@@ -12,7 +12,7 @@ keywords = ["scipy", "optimization", "ode", "interpolation", "statistics"]
 categories = ["algorithms", "mathematics", "science"]
 
 [dependencies]
-numr = { version = "0.17.0" }
+numr = { version = "1.0" }
 
 [dev-dependencies]
 
