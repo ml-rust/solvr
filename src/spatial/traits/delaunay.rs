@@ -49,14 +49,15 @@ pub trait DelaunayAlgorithms<R: Runtime<DType = DType>> {
     ///
     /// # Algorithm
     ///
-    /// Uses the Bowyer-Watson incremental algorithm:
-    /// 1. Create a super-triangle/tetrahedron containing all points
-    /// 2. Insert points one by one
-    /// 3. For each point, find all simplices whose circumsphere contains it
-    /// 4. Remove those simplices and re-triangulate the cavity
-    /// 5. Remove simplices connected to the super-simplex
+    /// Uses Spatial-Hilbert + BRIO ordered Bowyer-Watson incremental algorithm
+    /// with exact adaptive-precision Shewchuk `orient2d` and `incircle` predicates:
+    /// 1. Sort and deduplicate points along a 2D Hilbert curve and schedule BRIO rounds
+    /// 2. Initialize a closed triangulation with a symbolic vertex at infinity
+    /// 3. Locate containing simplex via adjacency visibility walk from last inserted triangle
+    /// 4. Expand Delaunay cavity via DFS using exact `incircle` and re-triangulate
+    /// 5. Drop infinite triangles and emit dense `simplices`, `neighbors`, and `convex_hull`
     ///
-    /// Complexity: O(n^(d/2+1)) worst case, O(n log n) for well-distributed points.
+    /// Complexity: O(n log n) expected/typical.
     ///
     /// # Examples
     ///

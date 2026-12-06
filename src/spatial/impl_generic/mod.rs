@@ -29,6 +29,8 @@ mod voronoi;
 pub use balltree::{balltree_build_impl, balltree_query_impl, balltree_query_radius_impl};
 pub use convex_hull::{convex_hull_contains_impl, convex_hull_impl};
 pub use delaunay::{delaunay_find_simplex_impl, delaunay_impl, delaunay_vertex_neighbors_impl};
+#[cfg(test)]
+pub(crate) use delaunay::{incircle, orient2d};
 pub use distance::{cdist_impl, pdist_impl, squareform_impl, squareform_inverse_impl};
 pub use distance_transform::{distance_transform_edt_impl, distance_transform_impl};
 pub use halfspace_intersection::halfspace_intersection_impl;

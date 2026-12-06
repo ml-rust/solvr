@@ -70,9 +70,9 @@ where
             if neighbor != -1 {
                 let ns = neighbor as usize;
                 if ns > s {
-                    // Get the two points sharing this edge
-                    let e_v1 = simplices_data[s * 3 + k] as usize;
-                    let e_v2 = simplices_data[s * 3 + ((k + 1) % 3)] as usize;
+                    // Get the two points sharing the edge opposite vertex k
+                    let e_v1 = simplices_data[s * 3 + ((k + 1) % 3)] as usize;
+                    let e_v2 = simplices_data[s * 3 + ((k + 2) % 3)] as usize;
 
                     let ridge = if e_v1 < e_v2 {
                         (e_v1, e_v2)

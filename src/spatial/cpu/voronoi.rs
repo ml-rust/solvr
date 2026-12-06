@@ -30,6 +30,7 @@ impl VoronoiAlgorithms<CpuRuntime> for CpuClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spatial::traits::delaunay::DelaunayAlgorithms;
     use numr::runtime::cpu::CpuDevice;
 
     fn setup() -> (CpuClient, CpuDevice) {
@@ -94,5 +95,34 @@ mod tests {
         assert_eq!(regions[0], 0);
         assert_eq!(regions[1], 1);
         assert_eq!(regions[2], 2);
+    }
+
+    #[test]
+    fn test_voronoi_ridge_points_opposite_vertex() -> Result<()> {
+        let (client, device) = setup();
+        // Square with 1 interior point: 4 interior ridges connecting circumcenters
+        let points = Tensor::<CpuRuntime>::from_slice(
+            &[0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 0.0, 2.0, 1.0, 1.0],
+            &[5, 2],
+            &device,
+        )?;
+        let tri = client.delaunay(&points)?;
+        let vor = client.voronoi_from_delaunay(&tri)?;
+        let rv = vor.ridge_vertices.try_to_vec::<i64>()?;
+        let rp = vor.ridge_points.try_to_vec::<i64>()?;
+        let simplices = tri.simplices.try_to_vec::<i64>()?;
+        assert_eq!(rp.len(), 8); // 4 interior ridges
+
+        for r in 0..4 {
+            let t0 = rv[r * 2] as usize;
+            let t1 = rv[r * 2 + 1] as usize;
+            let p0 = rp[r * 2];
+            let p1 = rp[r * 2 + 1];
+            let s0 = &simplices[t0 * 3..t0 * 3 + 3];
+            let s1 = &simplices[t1 * 3..t1 * 3 + 3];
+            assert!(s0.contains(&p0) && s0.contains(&p1));
+            assert!(s1.contains(&p0) && s1.contains(&p1));
+        }
+        Ok(())
     }
 }
