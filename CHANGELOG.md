@@ -11,6 +11,16 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-06
+
+### Changed
+
+- `spatial::delaunay`: replace `O(N^2)` Bowyer-Watson triangulation with `O(N log N)` Spatial-Hilbert + BRIO walking Bowyer-Watson using adaptive Shewchuk `orient2d` and `incircle` predicates, Jump-and-Walk `delaunay_find_simplex`, and flat CSR `delaunay_vertex_neighbors`.
+
+### Fixed
+
+- `spatial::voronoi`: align ridge generator vertex indexing with opposite-vertex `neighbors[i, j]` ordering.
+
 ## [0.6.0] - 2026-11-29
 
 ### Breaking
