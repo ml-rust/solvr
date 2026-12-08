@@ -1,6 +1,6 @@
 [package]
 name = "solvr"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 rust-version = "1.95"
 description = "Scientific computing library for Rust, in the role of SciPy: optimization, ODE and PDE solvers, interpolation, statistics, signal processing and spatial algorithms"

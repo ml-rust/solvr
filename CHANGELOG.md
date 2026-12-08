@@ -11,6 +11,18 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-08
+
+### Added
+
+- `optimize::doe`: add maximin `latin_hypercube` and `latin_hypercube_tensor` space-filling DOE samplers. Call `latin_hypercube` with `LatinHypercubeOptions` to generate stratified samples.
+- `optimize::multiobj`: add constrained `nsga2` multi-objective optimizer, `EvalStatus::InfeasibleDomain`, and exact `hypervolume_2d`. Return `EvalStatus::InfeasibleDomain` from callbacks when trial evaluations fail.
+- `optimize::minimize`: add `finite_difference_gradient_bounded` and `finite_difference_jacobian_bounded` and wire them into `slsqp` and `trust_constr`. Trial steps stay inside variable bounds and backtrack on non-finite evaluations.
+
+### Fixed
+
+- `optimize::constrained`: fix active-set QP Lagrange multiplier sign (`mu = -lambda`) in `qp_subproblem_impl`. Bound-constrained SLSQP problems now converge on active box faces without cycling.
+
 ## [0.6.1] - 2026-12-06
 
 ### Changed
