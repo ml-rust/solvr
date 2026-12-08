@@ -138,4 +138,66 @@ mod tests {
             sol[1]
         );
     }
+
+    #[test]
+    fn test_slsqp_bounded_fd_never_leaves_box() {
+        let (device, client) = setup();
+        // Start directly on the upper/lower boundaries: x0 = [0.0, 1.0]
+        // Minimize (x - (-0.5))^2 + (y - 1.5)^2 on [0, 1]^2 -> optimum at [0.0, 1.0],
+        // and also test moving from [1.0, 0.0] to [0.0, 1.0].
+        let lower = Tensor::<CpuRuntime>::from_slice(&[0.0, 0.0], &[2], &device).unwrap();
+        let upper = Tensor::<CpuRuntime>::from_slice(&[1.0, 1.0], &[2], &device).unwrap();
+        let bounds = Bounds {
+            lower: Some(lower),
+            upper: Some(upper),
+        };
+
+        let strict_obj = |x: &Tensor<CpuRuntime>| -> Result<f64> {
+            let d: Vec<f64> = x.to_vec();
+            for (i, &xi) in d.iter().enumerate() {
+                if !(0.0..=1.0).contains(&xi) {
+                    return Err(numr::error::Error::InvalidArgument {
+                        arg: "x",
+                        reason: format!("coordinate {i} = {xi} left [0.0, 1.0]"),
+                    });
+                }
+            }
+            Ok((d[0] + 0.5).powi(2) + (d[1] - 1.5).powi(2))
+        };
+
+        // Case 1: start on boundary optimum [0.0, 1.0]
+        let x0_boundary = Tensor::<CpuRuntime>::from_slice(&[0.0, 1.0], &[2], &device).unwrap();
+        let res1 = client
+            .slsqp(
+                strict_obj,
+                &x0_boundary,
+                &[],
+                &bounds,
+                &ConstrainedOptions::default(),
+            )
+            .unwrap();
+        let sol1: Vec<f64> = res1.x.to_vec();
+        assert!((sol1[0] - 0.0).abs() < 1e-6);
+        assert!((sol1[1] - 1.0).abs() < 1e-6);
+
+        // Case 2: start at opposite corner [1.0, 0.0] and converge to [0.0, 1.0]
+        let x0_corner = Tensor::<CpuRuntime>::from_slice(&[1.0, 0.0], &[2], &device).unwrap();
+        let res2 = client
+            .slsqp(
+                strict_obj,
+                &x0_corner,
+                &[],
+                &bounds,
+                &ConstrainedOptions {
+                    max_iter: 100,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let sol2: Vec<f64> = res2.x.to_vec();
+        assert!((0.0..=1.0).contains(&sol2[0]));
+        assert!((0.0..=1.0).contains(&sol2[1]));
+        assert!(sol2[0] < 0.05, "expected x[0] near 0.0, got {}", sol2[0]);
+        assert!(sol2[1] > 0.95, "expected x[1] near 1.0, got {}", sol2[1]);
+    }
 }

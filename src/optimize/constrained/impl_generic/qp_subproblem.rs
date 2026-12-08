@@ -54,26 +54,7 @@ where
 
     // No constraints: solve B*d = -g directly
     if !has_eq && !has_ineq {
-        let neg_g = client
-            .mul_scalar(g, -1.0)
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("qp_subproblem: negate g - {}", e),
-            })?;
-        let neg_g_col = neg_g
-            .reshape(&[n, 1])
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("qp_subproblem: reshape - {}", e),
-            })?;
-        let d_col = LinearAlgebraAlgorithms::solve(client, b, &neg_g_col).map_err(|e| {
-            OptimizeError::NumericalError {
-                message: format!("qp_subproblem: solve B*d=-g - {}", e),
-            }
-        })?;
-        let d = d_col
-            .reshape(&[n])
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("qp_subproblem: reshape d - {}", e),
-            })?;
+        let d = solve_unconstrained_qp(client, b, g, n)?;
         return Ok(QpSubproblemResult {
             d,
             lambda_eq: None,
@@ -132,32 +113,13 @@ where
 
         // Combine equality and active inequality constraints
         let (combined_a, combined_c) =
-            build_active_constraints(client, a_e, c_e, a_i, c_i, &active_rows, n)?;
+            build_active_constraints(client, a_e, c_e, a_i, c_i, &active_rows)?;
 
         let m_active = m_eq + active_rows.len();
 
         if m_active == 0 {
             // No active constraints, solve unconstrained
-            let neg_g = client
-                .mul_scalar(g, -1.0)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("qp_subproblem: negate g - {}", e),
-                })?;
-            let neg_g_col = neg_g
-                .reshape(&[n, 1])
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("qp_subproblem: reshape - {}", e),
-                })?;
-            let d_col = LinearAlgebraAlgorithms::solve(client, b, &neg_g_col).map_err(|e| {
-                OptimizeError::NumericalError {
-                    message: format!("qp_subproblem: solve - {}", e),
-                }
-            })?;
-            d = d_col
-                .reshape(&[n])
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("qp_subproblem: reshape d - {}", e),
-                })?;
+            d = solve_unconstrained_qp(client, b, g, n)?;
         } else {
             let ca = combined_a.as_ref().ok_or(OptimizeError::InvalidInput {
                 context: "qp_subproblem: expected combined constraint matrix".to_string(),
@@ -179,26 +141,28 @@ where
                 lambda_eq_out = Some(eq_lambda);
             }
 
-            // Check if any active inequality multiplier is negative -> remove from active set
+            // KKT solves B*d + A'*lambda = -g, so for A*d + c >= 0 the dual multiplier
+            // is mu = -lambda >= 0; remove active constraints with mu < 0 (lambda > 0).
             let mut removed = false;
-            for (idx, &row_i) in active_rows.iter().enumerate() {
-                // Extract single multiplier value for this active constraint
-                let lam_narrow =
-                    lambda
-                        .narrow(0, m_eq + idx, 1)
-                        .map_err(|e| OptimizeError::NumericalError {
-                            message: format!("qp_subproblem: extract multiplier {} - {}", idx, e),
-                        })?;
-                let lam: f64 = lam_narrow
+            if !active_rows.is_empty() {
+                let ineq_lambda = lambda.narrow(0, m_eq, active_rows.len()).map_err(|e| {
+                    OptimizeError::NumericalError {
+                        message: format!("qp_subproblem: extract ineq lambdas - {}", e),
+                    }
+                })?;
+                let ineq_lambda_vals: Vec<f64> = ineq_lambda
                     .contiguous()
                     .map_err(|e| OptimizeError::NumericalError {
-                        message: format!("qp_subproblem: contiguous lam - {}", e),
+                        message: format!("qp_subproblem: contiguous ineq lambdas - {}", e),
                     })?
-                    .to_vec()[0]; // Single scalar extraction
-                lambda_ineq_vals[row_i] = lam;
-                if lam < 0.0 {
-                    active_set[row_i] = false;
-                    removed = true;
+                    .to_vec();
+                for (&row_i, &lam) in active_rows.iter().zip(ineq_lambda_vals.iter()) {
+                    let mu = -lam;
+                    lambda_ineq_vals[row_i] = mu;
+                    if mu < -1e-12 {
+                        active_set[row_i] = false;
+                        removed = true;
+                    }
                 }
             }
             if removed {
@@ -229,28 +193,19 @@ where
                 message: format!("qp_subproblem: c_i + A_i*d - {}", e),
             })?;
 
-        // Find most violated inactive constraint using tensor operations
+        // Find most violated inactive constraint in a single host transfer
+        let residual_vals: Vec<f64> = residual.to_vec();
         let mut worst_violation = 0.0;
         let mut worst_idx = None;
-        for (i, is_active) in active_set.iter().enumerate().take(m_ineq) {
-            if !*is_active {
-                // Extract single residual value for constraint i
-                let res_narrow =
-                    residual
-                        .narrow(0, i, 1)
-                        .map_err(|e| OptimizeError::NumericalError {
-                            message: format!("qp_subproblem: extract residual {} - {}", i, e),
-                        })?;
-                let val: f64 = res_narrow
-                    .contiguous()
-                    .map_err(|e| OptimizeError::NumericalError {
-                        message: format!("qp_subproblem: contiguous val - {}", e),
-                    })?
-                    .to_vec()[0]; // Single scalar extraction
-                if val < worst_violation {
-                    worst_violation = val;
-                    worst_idx = Some(i);
-                }
+        for (i, (&is_active, &val)) in active_set
+            .iter()
+            .zip(residual_vals.iter())
+            .enumerate()
+            .take(m_ineq)
+        {
+            if !is_active && val < worst_violation {
+                worst_violation = val;
+                worst_idx = Some(i);
             }
         }
 
@@ -283,6 +238,39 @@ where
         lambda_eq: None,
         lambda_ineq: None,
     })
+}
+
+/// Solve unconstrained QP: `B * d = -g`.
+fn solve_unconstrained_qp<R, C>(
+    client: &C,
+    b: &Tensor<R>,
+    g: &Tensor<R>,
+    n: usize,
+) -> OptimizeResult<Tensor<R>>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + RuntimeClient<R>,
+{
+    let neg_g = client
+        .mul_scalar(g, -1.0)
+        .map_err(|e| OptimizeError::NumericalError {
+            message: format!("qp_subproblem: negate g - {}", e),
+        })?;
+    let neg_g_col = neg_g
+        .reshape(&[n, 1])
+        .map_err(|e| OptimizeError::NumericalError {
+            message: format!("qp_subproblem: reshape - {}", e),
+        })?;
+    let d_col = LinearAlgebraAlgorithms::solve(client, b, &neg_g_col).map_err(|e| {
+        OptimizeError::NumericalError {
+            message: format!("qp_subproblem: solve B*d=-g - {}", e),
+        }
+    })?;
+    d_col
+        .reshape(&[n])
+        .map_err(|e| OptimizeError::NumericalError {
+            message: format!("qp_subproblem: reshape d - {}", e),
+        })
 }
 
 /// Solve equality-constrained QP via KKT system.
@@ -403,7 +391,6 @@ fn build_active_constraints<R, C>(
     a_ineq: &Tensor<R>,
     c_ineq: &Tensor<R>,
     active_rows: &[usize],
-    _n: usize,
 ) -> OptimizeResult<(Option<Tensor<R>>, Option<Tensor<R>>)>
 where
     R: Runtime<DType = DType>,
@@ -416,8 +403,9 @@ where
         return Ok((None, None));
     }
 
-    let mut a_parts: Vec<Tensor<R>> = Vec::new();
-    let mut c_parts: Vec<Tensor<R>> = Vec::new();
+    let cap = m_active + usize::from(a_eq.is_some());
+    let mut a_parts: Vec<Tensor<R>> = Vec::with_capacity(cap);
+    let mut c_parts: Vec<Tensor<R>> = Vec::with_capacity(cap);
 
     if let (Some(ae), Some(ce)) = (a_eq, c_eq) {
         a_parts.push(ae.clone());

@@ -17,6 +17,8 @@
 //! - [`global`] - Global optimization (escaping local minima)
 //! - [`linprog`] - Linear programming (Simplex, MILP)
 //! - [`conic`] - Conic programming (SOCP, SDP)
+//! - [`doe`] - Design of Experiments (maximin Latin Hypercube Sampling)
+//! - [`multiobj`] - Constrained multi-objective optimization (NSGA-II)
 //!
 //! # Example
 //!
@@ -34,12 +36,14 @@
 
 pub mod conic;
 pub mod constrained;
+pub mod doe;
 pub mod error;
 pub mod global;
 pub mod impl_generic;
 pub mod least_squares;
 pub mod linprog;
 pub mod minimize;
+pub mod multiobj;
 pub mod qp;
 pub mod roots;
 pub mod scalar;
@@ -106,8 +110,14 @@ pub use linprog::{
 // Constrained optimization
 pub use constrained::{
     Bounds, CobylaAlgorithms, ConstrainedOptions, ConstrainedResult, Constraint, ConstraintType,
-    SlsqpAlgorithms, TrustConstrAlgorithms,
+    EvalStatus, SlsqpAlgorithms, TrustConstrAlgorithms,
 };
+
+// Design of Experiments
+pub use doe::{LatinHypercubeOptions, latin_hypercube, latin_hypercube_tensor};
+
+// Constrained multi-objective optimization
+pub use multiobj::{MultiObjEval, Nsga2Options, Nsga2Result, Nsga2Solution, hypervolume_2d, nsga2};
 
 // Quadratic programming
 pub use qp::{QpAlgorithms, QpMethod, QpOptions, QpResult};

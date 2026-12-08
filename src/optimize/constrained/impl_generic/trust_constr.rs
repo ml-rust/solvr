@@ -18,7 +18,7 @@ use crate::optimize::constrained::traits::types::{
 };
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::minimize::impl_generic::utils::{
-    finite_difference_gradient, finite_difference_jacobian, tensor_dot, tensor_norm,
+    finite_difference_gradient_bounded, finite_difference_jacobian_bounded, tensor_dot, tensor_norm,
 };
 
 /// Trust-constr implementation generic over Runtime.
@@ -35,7 +35,7 @@ where
     C: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + RuntimeClient<R>,
     F: Fn(&Tensor<R>) -> Result<f64>,
 {
-    let n = x0.shape()[0];
+    let n = x0.shape().first().copied().unwrap_or(0);
     if n == 0 {
         return Err(OptimizeError::InvalidInput {
             context: "trust_constr: empty initial guess".to_string(),
@@ -51,7 +51,7 @@ where
     if has_inequality {
         barrier_method(client, &f, x0, constraints, bounds, options, n)
     } else {
-        equality_sqp(client, &f, x0, constraints, options, n)
+        equality_sqp(client, &f, x0, constraints, bounds, options, n)
     }
 }
 
@@ -61,6 +61,7 @@ fn equality_sqp<R, C, F>(
     f: &F,
     x0: &Tensor<R>,
     constraints: &[Constraint<'_, R>],
+    bounds: &Bounds<R>,
     options: &ConstrainedOptions,
     n: usize,
 ) -> OptimizeResult<ConstrainedResult<R>>
@@ -70,9 +71,16 @@ where
     F: Fn(&Tensor<R>) -> Result<f64>,
 {
     let mut x = x0.clone();
+    let lower_vec: Option<Vec<f64>> = bounds.lower.as_ref().map(|t| t.to_vec());
+    let upper_vec: Option<Vec<f64>> = bounds.upper.as_ref().map(|t| t.to_vec());
     let mut fx = f(&x).map_err(|e| OptimizeError::NumericalError {
         message: format!("trust_constr: initial f - {}", e),
     })?;
+    if !fx.is_finite() {
+        return Err(OptimizeError::NumericalError {
+            message: "trust_constr: initial f returned non-finite value".to_string(),
+        });
+    }
     let mut nfev = 1usize;
     let mut trust_radius = 1.0;
     let eta = 0.1; // Accept ratio threshold
@@ -86,32 +94,68 @@ where
             })?;
 
     for iter in 0..options.max_iter {
-        let grad = finite_difference_gradient(client, f, &x, fx, options.eps).map_err(|e| {
-            OptimizeError::NumericalError {
-                message: format!("trust_constr: gradient - {}", e),
-            }
+        let grad = finite_difference_gradient_bounded(
+            client,
+            f,
+            &x,
+            fx,
+            options.eps,
+            lower_vec.as_deref(),
+            upper_vec.as_deref(),
+        )
+        .map_err(|e| OptimizeError::NumericalError {
+            message: format!("trust_constr: gradient - {}", e),
         })?;
         nfev += n;
 
         // Evaluate constraint values and Jacobian
-        let (c_vals, jac) = eval_eq_constraints(client, &x, constraints, n, options.eps)?;
+        let (c_vals, _jac) = eval_eq_constraints(
+            client,
+            &x,
+            constraints,
+            n,
+            options.eps,
+            lower_vec.as_deref(),
+            upper_vec.as_deref(),
+        )?;
         nfev += constraints.len() * (n + 1);
 
-        let max_viol = if let Some(ref c) = c_vals {
-            // Use tensor operations to compute max absolute value
-            let abs_c = client.abs(c).map_err(|e| OptimizeError::NumericalError {
-                message: format!("trust_constr: abs c - {}", e),
-            })?;
-            let max_val =
-                client
-                    .max(&abs_c, &[0], false)
-                    .map_err(|e| OptimizeError::NumericalError {
-                        message: format!("trust_constr: max c - {}", e),
-                    })?;
-            max_val.to_vec()[0] // Single scalar extraction
-        } else {
-            0.0
-        };
+        let max_viol =
+            if let Some(ref c) = c_vals
+                && c.numel() > 0
+            {
+                // Use tensor operations to compute max absolute value
+                let abs_c = client.abs(c).map_err(|e| OptimizeError::NumericalError {
+                    message: format!("trust_constr: abs c - {}", e),
+                })?;
+                let max_val =
+                    client
+                        .max(&abs_c, &[0], false)
+                        .map_err(|e| OptimizeError::NumericalError {
+                            message: format!("trust_constr: max c - {}", e),
+                        })?;
+                match max_val.dtype() {
+                    DType::F32 => f64::from(max_val.item::<f32>().map_err(|e| {
+                        OptimizeError::NumericalError {
+                            message: format!("trust_constr: max c item - {}", e),
+                        }
+                    })?),
+                    DType::F64 => {
+                        max_val
+                            .item::<f64>()
+                            .map_err(|e| OptimizeError::NumericalError {
+                                message: format!("trust_constr: max c item - {}", e),
+                            })?
+                    }
+                    dtype => {
+                        return Err(OptimizeError::NumericalError {
+                            message: format!("trust_constr: unsupported dtype {dtype:?}"),
+                        });
+                    }
+                }
+            } else {
+                0.0
+            };
 
         let grad_norm = tensor_norm(client, &grad).map_err(|e| OptimizeError::NumericalError {
             message: format!("trust_constr: grad norm - {}", e),
@@ -130,15 +174,7 @@ where
         }
 
         // Compute trust region step
-        let step = compute_trust_step(
-            client,
-            &b_hess,
-            &grad,
-            jac.as_ref(),
-            c_vals.as_ref(),
-            trust_radius,
-            n,
-        )?;
+        let step = compute_trust_step(client, &b_hess, &grad, trust_radius, n)?;
 
         let x_trial = client
             .add(&x, &step)
@@ -146,10 +182,20 @@ where
                 message: format!("trust_constr: x + step - {}", e),
             })?;
 
-        let fx_trial = f(&x_trial).map_err(|e| OptimizeError::NumericalError {
-            message: format!("trust_constr: f trial - {}", e),
-        })?;
         nfev += 1;
+        let fx_trial = match f(&x_trial) {
+            Ok(v) if v.is_finite() => v,
+            _ => {
+                trust_radius *= 0.25;
+                if trust_radius < 1e-15 {
+                    return Err(OptimizeError::NumericalError {
+                        message: "trust_constr: trial evaluation failed and trust radius collapsed"
+                            .to_string(),
+                    });
+                }
+                continue;
+            }
+        };
 
         // Compute predicted reduction using quadratic model
         let pred_reduction = compute_predicted_reduction(client, &b_hess, &grad, &step, n)?;
@@ -177,8 +223,16 @@ where
 
         if ratio > eta {
             // Accept step
-            let grad_new = finite_difference_gradient(client, f, &x_trial, fx_trial, options.eps)
-                .map_err(|e| OptimizeError::NumericalError {
+            let grad_new = finite_difference_gradient_bounded(
+                client,
+                f,
+                &x_trial,
+                fx_trial,
+                options.eps,
+                lower_vec.as_deref(),
+                upper_vec.as_deref(),
+            )
+            .map_err(|e| OptimizeError::NumericalError {
                 message: format!("trust_constr: new gradient - {}", e),
             })?;
             nfev += n;
@@ -255,6 +309,9 @@ where
             })?;
     }
 
+    let lower_vec: Option<Vec<f64>> = bounds.lower.as_ref().map(|t| t.to_vec());
+    let upper_vec: Option<Vec<f64>> = bounds.upper.as_ref().map(|t| t.to_vec());
+
     let mut mu = 1.0; // Barrier parameter
     let mu_factor = 0.2; // Reduction factor
     let mu_min = 1e-12;
@@ -265,9 +322,17 @@ where
         // Inner problem: minimize f(x) - mu * sum(log(c_i(x))) for ineq constraints
         // subject to equality constraints
         let mu_current = mu;
+        let lower_slice = lower_vec.as_deref();
+        let upper_slice = upper_vec.as_deref();
         let barrier_f = |x_inner: &Tensor<R>| -> Result<f64> {
             let fx = f(x_inner)?;
-            let penalty = compute_barrier_penalty(x_inner, constraints, bounds, mu_current)?;
+            let penalty = compute_barrier_penalty(
+                x_inner,
+                constraints,
+                lower_slice,
+                upper_slice,
+                mu_current,
+            )?;
             Ok(fx + penalty)
         };
 
@@ -280,8 +345,17 @@ where
         };
 
         // Simple gradient descent for barrier subproblem
-        let (x_new, _fx_new, sub_nfev, sub_iter) =
-            barrier_inner_solve(client, &barrier_f, f, &x, bounds, &sub_options, n)?;
+        let (x_new, _fx_new, sub_nfev, sub_iter) = barrier_inner_solve(
+            client,
+            &barrier_f,
+            f,
+            &x,
+            bounds,
+            lower_slice,
+            upper_slice,
+            &sub_options,
+            n,
+        )?;
         nfev += sub_nfev;
         total_iter += sub_iter;
 
@@ -294,7 +368,8 @@ where
     })?;
     nfev += 1;
 
-    let max_viol = compute_max_violation_all(&x, constraints, bounds)?;
+    let max_viol =
+        compute_max_violation_all(&x, constraints, lower_vec.as_deref(), upper_vec.as_deref())?;
 
     Ok(ConstrainedResult {
         x,
@@ -312,12 +387,15 @@ where
 }
 
 /// Inner solve for the barrier subproblem using gradient descent with backtracking.
+#[allow(clippy::too_many_arguments)]
 fn barrier_inner_solve<R, C, F, G>(
     client: &C,
     barrier_f: &F,
     original_f: &G,
     x0: &Tensor<R>,
     bounds: &Bounds<R>,
+    lower_vec: Option<&[f64]>,
+    upper_vec: Option<&[f64]>,
     options: &ConstrainedOptions,
     n: usize,
 ) -> OptimizeResult<(Tensor<R>, f64, usize, usize)>
@@ -331,15 +409,26 @@ where
     let mut fx = barrier_f(&x).map_err(|e| OptimizeError::NumericalError {
         message: format!("barrier_inner: initial f - {}", e),
     })?;
+    if !fx.is_finite() {
+        return Err(OptimizeError::NumericalError {
+            message: "barrier_inner: initial f returned non-finite value".to_string(),
+        });
+    }
     let mut nfev = 1usize;
 
     for iter in 0..options.max_iter {
-        let grad =
-            finite_difference_gradient(client, barrier_f, &x, fx, options.eps).map_err(|e| {
-                OptimizeError::NumericalError {
-                    message: format!("barrier_inner: gradient - {}", e),
-                }
-            })?;
+        let grad = finite_difference_gradient_bounded(
+            client,
+            barrier_f,
+            &x,
+            fx,
+            options.eps,
+            lower_vec,
+            upper_vec,
+        )
+        .map_err(|e| OptimizeError::NumericalError {
+            message: format!("barrier_inner: gradient - {}", e),
+        })?;
         nfev += n;
 
         let grad_norm = tensor_norm(client, &grad).map_err(|e| OptimizeError::NumericalError {
@@ -364,6 +453,7 @@ where
 
         let mut alpha = 1.0 / grad_norm.max(1.0);
         let c_armijo = 1e-4;
+        let mut any_finite = false;
 
         for _ in 0..30 {
             let step = client.mul_scalar(&direction, alpha).map_err(|e| {
@@ -380,14 +470,17 @@ where
             // Clamp to bounds (stay strictly interior)
             let x_trial = clamp_interior(client, &x_trial, bounds, 1e-12)?;
 
+            nfev += 1;
             let fx_trial = match barrier_f(&x_trial) {
-                Ok(v) if v.is_finite() => v,
+                Ok(v) if v.is_finite() => {
+                    any_finite = true;
+                    v
+                }
                 _ => {
                     alpha *= 0.5;
                     continue;
                 }
             };
-            nfev += 1;
 
             if fx_trial <= fx - c_armijo * alpha * grad_norm * grad_norm {
                 x = x_trial;
@@ -395,6 +488,12 @@ where
                 break;
             }
             alpha *= 0.5;
+        }
+
+        if !any_finite {
+            return Err(OptimizeError::NumericalError {
+                message: "barrier_inner: all line search trial evaluations failed or returned non-finite values".to_string(),
+            });
         }
     }
 
@@ -411,7 +510,8 @@ where
 fn compute_barrier_penalty<R: Runtime<DType = DType>>(
     x: &Tensor<R>,
     constraints: &[Constraint<'_, R>],
-    bounds: &Bounds<R>,
+    lower: Option<&[f64]>,
+    upper: Option<&[f64]>,
     mu: f64,
 ) -> Result<f64> {
     let mut penalty = 0.0;
@@ -423,7 +523,7 @@ fn compute_barrier_penalty<R: Runtime<DType = DType>>(
         let c_val = (constraint.fun)(x)?;
         let vals: Vec<f64> = c_val.to_vec();
         for &v in &vals {
-            if v <= 0.0 {
+            if !v.is_finite() || v <= 0.0 {
                 return Ok(f64::INFINITY);
             }
             penalty -= mu * v.ln();
@@ -431,25 +531,25 @@ fn compute_barrier_penalty<R: Runtime<DType = DType>>(
     }
 
     // Bound barriers
-    let x_vals: Vec<f64> = x.to_vec();
-    if let Some(ref lower) = bounds.lower {
-        let l_vals: Vec<f64> = lower.to_vec();
-        for (xi, li) in x_vals.iter().zip(l_vals.iter()) {
-            let slack = xi - li;
-            if slack <= 0.0 {
-                return Ok(f64::INFINITY);
+    if lower.is_some() || upper.is_some() {
+        let x_vals: Vec<f64> = x.to_vec();
+        if let Some(l_vals) = lower {
+            for (xi, li) in x_vals.iter().zip(l_vals.iter()) {
+                let slack = xi - li;
+                if !slack.is_finite() || slack <= 0.0 {
+                    return Ok(f64::INFINITY);
+                }
+                penalty -= mu * slack.ln();
             }
-            penalty -= mu * slack.ln();
         }
-    }
-    if let Some(ref upper) = bounds.upper {
-        let u_vals: Vec<f64> = upper.to_vec();
-        for (xi, ui) in x_vals.iter().zip(u_vals.iter()) {
-            let slack = ui - xi;
-            if slack <= 0.0 {
-                return Ok(f64::INFINITY);
+        if let Some(u_vals) = upper {
+            for (xi, ui) in x_vals.iter().zip(u_vals.iter()) {
+                let slack = ui - xi;
+                if !slack.is_finite() || slack <= 0.0 {
+                    return Ok(f64::INFINITY);
+                }
+                penalty -= mu * slack.ln();
             }
-            penalty -= mu * slack.ln();
         }
     }
 
@@ -467,20 +567,21 @@ where
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
     let mut result = x.clone();
-    if let Some(ref lower) = bounds.lower {
-        let lower_margin =
-            client
-                .add_scalar(lower, margin)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("clamp_interior: lower + margin - {}", e),
-                })?;
-        result =
-            client
-                .maximum(&result, &lower_margin)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("clamp_interior: max lower - {}", e),
-                })?;
-    }
+    let lower_margin = if let Some(ref lower) = bounds.lower {
+        let lm = client
+            .add_scalar(lower, margin)
+            .map_err(|e| OptimizeError::NumericalError {
+                message: format!("clamp_interior: lower + margin - {}", e),
+            })?;
+        result = client
+            .maximum(&result, &lm)
+            .map_err(|e| OptimizeError::NumericalError {
+                message: format!("clamp_interior: max lower - {}", e),
+            })?;
+        Some(lm)
+    } else {
+        None
+    };
     if let Some(ref upper) = bounds.upper {
         let upper_margin =
             client
@@ -488,22 +589,19 @@ where
                 .map_err(|e| OptimizeError::NumericalError {
                     message: format!("clamp_interior: upper - margin - {}", e),
                 })?;
-        result = client
-            .maximum(
-                &client.minimum(&result, &upper_margin).map_err(|e| {
-                    OptimizeError::NumericalError {
-                        message: format!("clamp_interior: min upper - {}", e),
-                    }
-                })?,
-                &client
-                    .add_scalar(bounds.lower.as_ref().unwrap_or(&result), margin)
-                    .map_err(|e| OptimizeError::NumericalError {
-                        message: format!("clamp_interior: max check - {}", e),
-                    })?,
-            )
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("clamp_interior: max after min - {}", e),
-            })?;
+        result =
+            client
+                .minimum(&result, &upper_margin)
+                .map_err(|e| OptimizeError::NumericalError {
+                    message: format!("clamp_interior: min upper - {}", e),
+                })?;
+        if let Some(ref lm) = lower_margin {
+            result = client
+                .maximum(&result, lm)
+                .map_err(|e| OptimizeError::NumericalError {
+                    message: format!("clamp_interior: max after min - {}", e),
+                })?;
+        }
     }
     Ok(result)
 }
@@ -515,6 +613,8 @@ fn eval_eq_constraints<R, C>(
     constraints: &[Constraint<'_, R>],
     n: usize,
     eps: f64,
+    lower: Option<&[f64]>,
+    upper: Option<&[f64]>,
 ) -> OptimizeResult<(Option<Tensor<R>>, Option<Tensor<R>>)>
 where
     R: Runtime<DType = DType>,
@@ -536,14 +636,20 @@ where
         let c_val = (constraint.fun)(x).map_err(|e| OptimizeError::NumericalError {
             message: format!("trust_constr: eq constraint eval - {}", e),
         })?;
-        let m_i = c_val.shape()[0];
+        let m_i = c_val
+            .shape()
+            .first()
+            .copied()
+            .ok_or_else(|| OptimizeError::InvalidInput {
+                context: "trust_constr: equality constraint must return a 1D tensor".to_string(),
+            })?;
 
         let jac = if let Some(jac_fn) = constraint.jac {
             jac_fn(x).map_err(|e| OptimizeError::NumericalError {
                 message: format!("trust_constr: eq constraint jac - {}", e),
             })?
         } else {
-            finite_difference_jacobian(
+            finite_difference_jacobian_bounded(
                 client,
                 &|x_inner: &Tensor<R>| (constraint.fun)(x_inner),
                 x,
@@ -551,6 +657,8 @@ where
                 m_i,
                 n,
                 eps,
+                lower,
+                upper,
             )
             .map_err(|e| OptimizeError::NumericalError {
                 message: format!("trust_constr: eq fd jac - {}", e),
@@ -582,8 +690,6 @@ fn compute_trust_step<R, C>(
     client: &C,
     b: &Tensor<R>,
     g: &Tensor<R>,
-    _jac: Option<&Tensor<R>>,
-    _c_vals: Option<&Tensor<R>>,
     trust_radius: f64,
     n: usize,
 ) -> OptimizeResult<Tensor<R>>
@@ -591,13 +697,6 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + RuntimeClient<R>,
 {
-    // Cauchy point for the trust region
-    let _g_col = g
-        .reshape(&[n, 1])
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("trust_step: reshape g - {}", e),
-        })?;
-
     // Steepest descent: p = -g, scaled to trust region
     let g_norm = tensor_norm(client, g).map_err(|e| OptimizeError::NumericalError {
         message: format!("trust_step: g norm - {}", e),
@@ -629,12 +728,12 @@ where
         Err(_) => None,
     };
 
-    if let Some(ref step) = newton_step {
-        let step_norm = tensor_norm(client, step).map_err(|e| OptimizeError::NumericalError {
+    if let Some(step) = newton_step {
+        let step_norm = tensor_norm(client, &step).map_err(|e| OptimizeError::NumericalError {
             message: format!("trust_step: newton norm - {}", e),
         })?;
         if step_norm <= trust_radius {
-            return Ok(step.clone());
+            return Ok(step);
         }
     }
 
@@ -768,7 +867,8 @@ where
 fn compute_max_violation_all<R: Runtime<DType = DType>>(
     x: &Tensor<R>,
     constraints: &[Constraint<'_, R>],
-    bounds: &Bounds<R>,
+    lower: Option<&[f64]>,
+    upper: Option<&[f64]>,
 ) -> OptimizeResult<f64> {
     let mut max_viol = 0.0f64;
 
@@ -779,29 +879,35 @@ fn compute_max_violation_all<R: Runtime<DType = DType>>(
         let vals: Vec<f64> = c_val.to_vec();
         match constraint.kind {
             ConstraintType::Equality => {
-                for v in &vals {
+                for &v in &vals {
+                    if !v.is_finite() {
+                        return Ok(f64::INFINITY);
+                    }
                     max_viol = max_viol.max(v.abs());
                 }
             }
             ConstraintType::Inequality => {
-                for v in &vals {
+                for &v in &vals {
+                    if !v.is_finite() {
+                        return Ok(f64::INFINITY);
+                    }
                     max_viol = max_viol.max((-v).max(0.0));
                 }
             }
         }
     }
 
-    let x_vals: Vec<f64> = x.to_vec();
-    if let Some(ref lower) = bounds.lower {
-        let l_vals: Vec<f64> = lower.to_vec();
-        for (xi, li) in x_vals.iter().zip(l_vals.iter()) {
-            max_viol = max_viol.max((li - xi).max(0.0));
+    if lower.is_some() || upper.is_some() {
+        let x_vals: Vec<f64> = x.to_vec();
+        if let Some(l_vals) = lower {
+            for (xi, li) in x_vals.iter().zip(l_vals.iter()) {
+                max_viol = max_viol.max((li - xi).max(0.0));
+            }
         }
-    }
-    if let Some(ref upper) = bounds.upper {
-        let u_vals: Vec<f64> = upper.to_vec();
-        for (xi, ui) in x_vals.iter().zip(u_vals.iter()) {
-            max_viol = max_viol.max((xi - ui).max(0.0));
+        if let Some(u_vals) = upper {
+            for (xi, ui) in x_vals.iter().zip(u_vals.iter()) {
+                max_viol = max_viol.max((xi - ui).max(0.0));
+            }
         }
     }
 

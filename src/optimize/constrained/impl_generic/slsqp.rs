@@ -15,7 +15,7 @@ use crate::optimize::constrained::traits::types::{
 };
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::minimize::impl_generic::utils::{
-    finite_difference_gradient, tensor_dot, tensor_norm,
+    finite_difference_gradient_bounded, finite_difference_jacobian_bounded, tensor_dot, tensor_norm,
 };
 
 use super::qp_subproblem::qp_subproblem_impl;
@@ -34,7 +34,7 @@ where
     C: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + RuntimeClient<R>,
     F: Fn(&Tensor<R>) -> Result<f64>,
 {
-    let n = x0.shape()[0];
+    let n = x0.shape().first().copied().unwrap_or(0);
     if n == 0 {
         return Err(OptimizeError::InvalidInput {
             context: "slsqp: empty initial guess".to_string(),
@@ -46,9 +46,17 @@ where
     // Apply bounds to initial point
     x = apply_bounds(client, &x, bounds)?;
 
+    let lower_vec: Option<Vec<f64>> = bounds.lower.as_ref().map(|t| t.to_vec());
+    let upper_vec: Option<Vec<f64>> = bounds.upper.as_ref().map(|t| t.to_vec());
+
     let mut fx = f(&x).map_err(|e| OptimizeError::NumericalError {
         message: format!("slsqp: initial f eval - {}", e),
     })?;
+    if !fx.is_finite() {
+        return Err(OptimizeError::NumericalError {
+            message: "slsqp: initial f eval returned non-finite value".to_string(),
+        });
+    }
     let mut nfev = 1usize;
 
     // Initialize BFGS Hessian approximation as identity
@@ -74,11 +82,18 @@ where
         .collect();
 
     for iter in 0..options.max_iter {
-        // Compute objective gradient via finite differences
-        let grad = finite_difference_gradient(client, &f, &x, fx, options.eps).map_err(|e| {
-            OptimizeError::NumericalError {
-                message: format!("slsqp: gradient - {}", e),
-            }
+        // Compute objective gradient via bounded finite differences
+        let grad = finite_difference_gradient_bounded(
+            client,
+            &f,
+            &x,
+            fx,
+            options.eps,
+            lower_vec.as_deref(),
+            upper_vec.as_deref(),
+        )
+        .map_err(|e| OptimizeError::NumericalError {
+            message: format!("slsqp: gradient - {}", e),
         })?;
         nfev += n;
 
@@ -90,6 +105,8 @@ where
             &eq_indices,
             n,
             options.eps,
+            lower_vec.as_deref(),
+            upper_vec.as_deref(),
             &mut nfev,
         )?;
         let (a_ineq, c_ineq) = evaluate_constraints(
@@ -99,6 +116,8 @@ where
             &ineq_indices,
             n,
             options.eps,
+            lower_vec.as_deref(),
+            upper_vec.as_deref(),
             &mut nfev,
         )?;
 
@@ -140,7 +159,7 @@ where
 
         // L1 merit function line search
         let (x_new, fx_new, ls_evals) =
-            merit_line_search(client, &f, &x, d, fx, constraints, options)?;
+            merit_line_search(client, &f, &x, d, fx, constraints, bounds)?;
         nfev += ls_evals;
 
         // Compute step and gradient differences for BFGS update
@@ -166,10 +185,18 @@ where
             });
         }
 
-        let grad_new = finite_difference_gradient(client, &f, &x_new, fx_new, options.eps)
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("slsqp: new gradient - {}", e),
-            })?;
+        let grad_new = finite_difference_gradient_bounded(
+            client,
+            &f,
+            &x_new,
+            fx_new,
+            options.eps,
+            lower_vec.as_deref(),
+            upper_vec.as_deref(),
+        )
+        .map_err(|e| OptimizeError::NumericalError {
+            message: format!("slsqp: new gradient - {}", e),
+        })?;
         nfev += n;
 
         let y = client
@@ -193,6 +220,8 @@ where
             &eq_indices,
             n,
             options.eps,
+            lower_vec.as_deref(),
+            upper_vec.as_deref(),
             &mut nfev,
         )?;
         let (_, c_ineq_final) = evaluate_constraints(
@@ -202,6 +231,8 @@ where
             &ineq_indices,
             n,
             options.eps,
+            lower_vec.as_deref(),
+            upper_vec.as_deref(),
             &mut nfev,
         )?;
         compute_max_violation(client, c_eq_final.as_ref(), c_ineq_final.as_ref())?
@@ -221,7 +252,7 @@ where
 /// Evaluate constraints and compute Jacobians.
 ///
 /// Returns (Jacobian [m, n], constraint_values [m]) or (None, None) if no constraints.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn evaluate_constraints<R, C>(
     client: &C,
     x: &Tensor<R>,
@@ -229,6 +260,8 @@ fn evaluate_constraints<R, C>(
     indices: &[usize],
     n: usize,
     eps: f64,
+    lower: Option<&[f64]>,
+    upper: Option<&[f64]>,
     nfev: &mut usize,
 ) -> OptimizeResult<(Option<Tensor<R>>, Option<Tensor<R>>)>
 where
@@ -251,7 +284,13 @@ where
         })?;
         *nfev += 1;
 
-        let m_i = c_val.shape()[0];
+        let m_i = c_val
+            .shape()
+            .first()
+            .copied()
+            .ok_or_else(|| OptimizeError::InvalidInput {
+                context: format!("slsqp: constraint {} must return a 1D tensor", idx),
+            })?;
 
         // Compute or use provided Jacobian
         let jac = if let Some(jac_fn) = constraint.jac {
@@ -261,8 +300,8 @@ where
             *nfev += 1;
             j
         } else {
-            // Finite difference Jacobian
-            let j = crate::optimize::minimize::impl_generic::utils::finite_difference_jacobian(
+            // Bounded finite difference Jacobian
+            let j = finite_difference_jacobian_bounded(
                 client,
                 &|x_inner: &Tensor<R>| (constraint.fun)(x_inner),
                 x,
@@ -270,6 +309,8 @@ where
                 m_i,
                 n,
                 eps,
+                lower,
+                upper,
             )
             .map_err(|e| OptimizeError::NumericalError {
                 message: format!("slsqp: constraint {} fd jac - {}", idx, e),
@@ -327,6 +368,8 @@ where
         c_parts.push(c.clone());
     }
 
+    let mut identity_cache: Option<Tensor<R>> = None;
+
     // Lower bounds: x - lower >= 0
     if let Some(ref lower) = bounds.lower {
         let identity =
@@ -335,6 +378,7 @@ where
                 .map_err(|e| OptimizeError::NumericalError {
                     message: format!("bounds: identity - {}", e),
                 })?;
+        identity_cache = Some(identity.clone());
         let c_lower = client
             .sub(x, lower)
             .map_err(|e| OptimizeError::NumericalError {
@@ -346,15 +390,17 @@ where
 
     // Upper bounds: upper - x >= 0
     if let Some(ref upper) = bounds.upper {
-        let neg_identity =
-            client
+        let identity = match identity_cache {
+            Some(id) => id,
+            None => client
                 .eye(n, None, DType::F64)
                 .map_err(|e| OptimizeError::NumericalError {
                     message: format!("bounds: identity - {}", e),
-                })?;
+                })?,
+        };
         let neg_identity =
             client
-                .mul_scalar(&neg_identity, -1.0)
+                .mul_scalar(&identity, -1.0)
                 .map_err(|e| OptimizeError::NumericalError {
                     message: format!("bounds: negate identity - {}", e),
                 })?;
@@ -388,6 +434,32 @@ where
     Ok((Some(a_full), Some(c_full)))
 }
 
+/// Extract a single scalar value from a 1-element tensor as `f64`.
+fn scalar_tensor_to_f64<R: Runtime<DType = DType>>(
+    t: &Tensor<R>,
+    ctx: &str,
+) -> OptimizeResult<f64> {
+    if t.numel() != 1 {
+        return Err(OptimizeError::NumericalError {
+            message: format!("{ctx}: expected scalar tensor, got shape {:?}", t.shape()),
+        });
+    }
+    match t.dtype() {
+        DType::F32 => t
+            .item::<f32>()
+            .map(f64::from)
+            .map_err(|e| OptimizeError::NumericalError {
+                message: format!("{ctx}: {e}"),
+            }),
+        DType::F64 => t.item::<f64>().map_err(|e| OptimizeError::NumericalError {
+            message: format!("{ctx}: {e}"),
+        }),
+        dtype => Err(OptimizeError::NumericalError {
+            message: format!("{ctx}: unsupported dtype {dtype:?}"),
+        }),
+    }
+}
+
 /// Compute maximum constraint violation.
 fn compute_max_violation<R, C>(
     client: &C,
@@ -400,7 +472,9 @@ where
 {
     let mut max_viol = 0.0f64;
 
-    if let Some(c) = c_eq {
+    if let Some(c) = c_eq
+        && c.numel() > 0
+    {
         // Max of absolute values for equality constraints
         let abs_c = client.abs(c).map_err(|e| OptimizeError::NumericalError {
             message: format!("compute_max_violation: abs eq - {}", e),
@@ -411,10 +485,12 @@ where
                 .map_err(|e| OptimizeError::NumericalError {
                     message: format!("compute_max_violation: max eq - {}", e),
                 })?;
-        max_viol = max_viol.max(max_eq.to_vec()[0]); // Single scalar extraction
+        max_viol = max_viol.max(scalar_tensor_to_f64(&max_eq, "compute_max_violation: eq")?);
     }
 
-    if let Some(c) = c_ineq {
+    if let Some(c) = c_ineq
+        && c.numel() > 0
+    {
         // For inequality: c >= 0, violation = max(0, -c)
         let neg_c = client
             .mul_scalar(c, -1.0)
@@ -439,7 +515,10 @@ where
                 .map_err(|e| OptimizeError::NumericalError {
                     message: format!("compute_max_violation: max ineq - {}", e),
                 })?;
-        max_viol = max_viol.max(max_ineq.to_vec()[0]); // Single scalar extraction
+        max_viol = max_viol.max(scalar_tensor_to_f64(
+            &max_ineq,
+            "compute_max_violation: ineq",
+        )?);
     }
 
     Ok(max_viol)
@@ -453,7 +532,7 @@ fn merit_line_search<R, C, F>(
     d: &Tensor<R>,
     fx: f64,
     constraints: &[Constraint<'_, R>],
-    _options: &ConstrainedOptions,
+    bounds: &Bounds<R>,
 ) -> OptimizeResult<(Tensor<R>, f64, usize)>
 where
     R: Runtime<DType = DType>,
@@ -467,8 +546,10 @@ where
     let mut nfev = 0usize;
 
     // Current merit value
-    let current_merit = compute_merit(client, f, x, constraints, fx, mu)?;
+    let current_merit = compute_merit(client, x, constraints, fx, mu)?;
     nfev += constraints.len();
+
+    let mut last_valid: Option<(Tensor<R>, f64)> = None;
 
     for _ in 0..30 {
         let scaled_d = client
@@ -476,50 +557,52 @@ where
             .map_err(|e| OptimizeError::NumericalError {
                 message: format!("merit_ls: scale d - {}", e),
             })?;
-        let x_new = client
+        let x_cand = client
             .add(x, &scaled_d)
             .map_err(|e| OptimizeError::NumericalError {
                 message: format!("merit_ls: x + alpha*d - {}", e),
             })?;
+        let x_new = apply_bounds(client, &x_cand, bounds)?;
 
-        let fx_new = f(&x_new).map_err(|e| OptimizeError::NumericalError {
-            message: format!("merit_ls: f eval - {}", e),
-        })?;
         nfev += 1;
+        let fx_new = match f(&x_new) {
+            Ok(v) if v.is_finite() => v,
+            _ => {
+                alpha *= rho;
+                continue;
+            }
+        };
 
-        let new_merit = compute_merit(client, f, &x_new, constraints, fx_new, mu)?;
         nfev += constraints.len();
+        let new_merit = match compute_merit(client, &x_new, constraints, fx_new, mu) {
+            Ok(v) if v.is_finite() => v,
+            _ => {
+                alpha *= rho;
+                continue;
+            }
+        };
 
         if new_merit <= current_merit - c_armijo * alpha * current_merit.abs().max(1.0) {
             return Ok((x_new, fx_new, nfev));
         }
 
+        last_valid = Some((x_new, fx_new));
         alpha *= rho;
     }
 
-    // Fallback: return with smallest step
-    let scaled_d = client
-        .mul_scalar(d, alpha)
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("merit_ls: fallback scale - {}", e),
-        })?;
-    let x_new = client
-        .add(x, &scaled_d)
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("merit_ls: fallback add - {}", e),
-        })?;
-    let fx_new = f(&x_new).map_err(|e| OptimizeError::NumericalError {
-        message: format!("merit_ls: fallback f - {}", e),
-    })?;
-    nfev += 1;
+    if let Some((x_new, fx_new)) = last_valid {
+        return Ok((x_new, fx_new, nfev));
+    }
 
-    Ok((x_new, fx_new, nfev))
+    Err(OptimizeError::NumericalError {
+        message: "merit_ls: all line search trial evaluations failed or returned non-finite values"
+            .to_string(),
+    })
 }
 
 /// Compute L1 merit function: f(x) + mu * sum(|c_eq|) + mu * sum(max(0, -c_ineq))
-fn compute_merit<R, C, F>(
+fn compute_merit<R, C>(
     client: &C,
-    _f: &F,
     x: &Tensor<R>,
     constraints: &[Constraint<'_, R>],
     fx: f64,
@@ -528,7 +611,6 @@ fn compute_merit<R, C, F>(
 where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
-    F: Fn(&Tensor<R>) -> Result<f64>,
 {
     let mut penalty = 0.0;
 
@@ -536,6 +618,9 @@ where
         let c_val = (constraint.fun)(x).map_err(|e| OptimizeError::NumericalError {
             message: format!("merit: constraint eval - {}", e),
         })?;
+        if c_val.numel() == 0 {
+            continue;
+        }
 
         match constraint.kind {
             ConstraintType::Equality => {
@@ -551,8 +636,7 @@ where
                         .map_err(|e| OptimizeError::NumericalError {
                             message: format!("merit: sum abs eq - {}", e),
                         })?;
-                let sc: f64 = sum_c.to_vec()[0]; // Single scalar extraction
-                penalty += sc;
+                penalty += scalar_tensor_to_f64(&sum_c, "merit: sum abs eq")?;
             }
             ConstraintType::Inequality => {
                 // Sum of max(0, -c)
@@ -578,8 +662,7 @@ where
                         message: format!("merit: sum ineq - {}", e),
                     }
                 })?;
-                let sv: f64 = sum_viol.to_vec()[0]; // Single scalar extraction
-                penalty += sv;
+                penalty += scalar_tensor_to_f64(&sum_viol, "merit: sum ineq")?;
             }
         }
     }

@@ -4,7 +4,20 @@ use crate::DType;
 use numr::runtime::Runtime;
 use numr::tensor::Tensor;
 
+/// Closure signature for nonlinear constraint functions and Jacobians.
 pub type ConstraintFn<'a, R> = dyn Fn(&Tensor<R>) -> numr::error::Result<Tensor<R>> + 'a;
+
+/// Evaluation status for objectives that may encounter infeasible parameter domains.
+///
+/// Returning [`EvalStatus::InfeasibleDomain`] signals that the candidate point lies
+/// outside the valid domain of the underlying model without aborting the optimization.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EvalStatus<T> {
+    /// Point was evaluated within the valid domain.
+    Feasible(T),
+    /// Point fell outside the valid domain and must be rejected without failing the run.
+    InfeasibleDomain,
+}
 
 /// Type of constraint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
