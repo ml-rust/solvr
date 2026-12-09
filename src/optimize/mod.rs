@@ -70,8 +70,8 @@ pub use minimize::{
 // Re-export scalar optimization (1D) - these are inherently scalar, not tensor
 pub use scalar::{
     MinimizeResult as ScalarMinResult, RootResult as ScalarRootResult, ScalarOptions as ScalarOpts,
-    bisect, brentq, minimize_scalar_bounded, minimize_scalar_brent, minimize_scalar_golden, newton,
-    ridder, secant,
+    bisect, bisect_predicate, brentq, minimize_scalar_bounded, minimize_scalar_brent,
+    minimize_scalar_golden, newton, ridder, secant,
 };
 
 // Global optimization

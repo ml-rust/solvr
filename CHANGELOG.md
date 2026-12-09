@@ -11,6 +11,10 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 ## [Unreleased]
 
+### Added
+
+- `optimize::scalar`: `bisect_predicate` bisects a monotone predicate for a fixed number of iterations. Use it when the function is undefined over part of the interval and a sign-based bracket does not apply.
+
 ## [0.6.2] - 2026-12-08
 
 ### Added

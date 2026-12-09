@@ -8,7 +8,7 @@ mod minimization;
 mod root_finding;
 
 pub use minimization::{minimize_scalar_bounded, minimize_scalar_brent, minimize_scalar_golden};
-pub use root_finding::{bisect, brentq, newton, ridder, secant};
+pub use root_finding::{bisect, bisect_predicate, brentq, newton, ridder, secant};
 
 /// Options for scalar root finding and minimization.
 #[derive(Debug, Clone)]

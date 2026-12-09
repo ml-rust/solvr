@@ -6,6 +6,47 @@ use crate::optimize::error::{OptimizeError, OptimizeResult};
 /// Numerical threshold for detecting singular matrices.
 const SINGULAR_THRESHOLD: f64 = 1e-14;
 
+/// Fixed-iteration bisection driven by a monotone predicate.
+///
+/// Halves `[lo, hi]` exactly `iterations` times. At each step `mid = 0.5 * (lo + hi)`;
+/// if `is_low(mid)` is `true`, `lo` moves to `mid`, otherwise `hi` moves to `mid`.
+/// Returns the midpoint of the final bracket.
+///
+/// Use this for monotone predicates (for example "the gap is still positive" or
+/// "flow below target") where the function may be undefined over part of the
+/// interval, so a sign-based bracket check does not apply.
+///
+/// # Arguments
+/// * `is_low` - Predicate; `true` means the answer lies above `mid`
+/// * `lo` - Start of the interval
+/// * `hi` - End of the interval
+/// * `iterations` - Number of halvings; the final bracket width is `(hi - lo) / 2^iterations`
+///
+/// # Notes
+/// * Deterministic: the result depends only on the predicate's answers and `iterations`.
+/// * The endpoints are never reordered or validated. `lo > hi` is allowed and the loop
+///   runs as written (`lo` moves on `true`, `hi` on `false`), so the result lies between
+///   the two endpoints.
+/// * A NaN endpoint propagates: every midpoint, and the result, is NaN.
+/// * `iterations == 0` returns `0.5 * (lo + hi)` without calling the predicate.
+pub fn bisect_predicate<F: FnMut(f64) -> bool>(
+    mut is_low: F,
+    lo: f64,
+    hi: f64,
+    iterations: usize,
+) -> f64 {
+    let (mut lo, mut hi) = (lo, hi);
+    for _ in 0..iterations {
+        let mid = 0.5 * (lo + hi);
+        if is_low(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 /// Bisection method for root finding.
 ///
 /// # Arguments
@@ -425,6 +466,72 @@ mod tests {
     fn test_bisect_invalid_interval() {
         let result = bisect(|x| x * x - 4.0, 3.0, 1.0, &ScalarOptions::default());
         assert!(matches!(result, Err(OptimizeError::InvalidInterval { .. })));
+    }
+
+    fn reference_bisect(is_low: impl Fn(f64) -> bool, lo: f64, hi: f64, n: usize) -> f64 {
+        let (mut lo, mut hi) = (lo, hi);
+        for _ in 0..n {
+            let mid = 0.5 * (lo + hi);
+            if is_low(mid) { lo = mid } else { hi = mid }
+        }
+        0.5 * (lo + hi)
+    }
+
+    #[test]
+    fn test_bisect_predicate_sqrt2() {
+        let n = 40;
+        let root = bisect_predicate(|x| x * x < 2.0, 0.0, 2.0, n);
+        assert!((root - 2_f64.sqrt()).abs() <= 2.0 / (1u64 << n) as f64);
+    }
+
+    #[test]
+    fn test_bisect_predicate_zero_iterations() {
+        let mut calls = 0;
+        let r = bisect_predicate(
+            |_| {
+                calls += 1;
+                true
+            },
+            1.0,
+            3.0,
+            0,
+        );
+        assert_eq!(r, 2.0);
+        assert_eq!(calls, 0);
+    }
+
+    /// Predicate, `lo`, `hi`, iteration count.
+    type BisectCase = (fn(f64) -> bool, f64, f64, usize);
+
+    #[test]
+    fn test_bisect_predicate_matches_reference_loop() {
+        let cases: [BisectCase; 4] = [
+            (|x| x * x < 2.0, 0.0, 2.0, 30),
+            (|x| x.exp() < 3.0, -1.0, 5.0, 53),
+            (|x| x < 0.3, 0.0, 1.0, 17),
+            (|x| x > 0.3, 1.0, 0.0, 25),
+        ];
+        for (p, lo, hi, n) in cases {
+            let got = bisect_predicate(p, lo, hi, n);
+            let want = reference_bisect(p, lo, hi, n);
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+    }
+
+    #[test]
+    fn test_bisect_predicate_undefined_region() {
+        // Predicate is false everywhere past c, so the result converges to c.
+        let c = 0.7;
+        let root = bisect_predicate(|x| x <= c, 0.0, 10.0, 60);
+        assert!((root - c).abs() < 1e-12);
+        // Always false: result collapses to lo; always true: collapses to hi.
+        assert!(bisect_predicate(|_| false, 0.0, 1.0, 50) < 1e-12);
+        assert!(bisect_predicate(|_| true, 0.0, 1.0, 50) > 1.0 - 1e-12);
+    }
+
+    #[test]
+    fn test_bisect_predicate_nan_endpoint() {
+        assert!(bisect_predicate(|_| true, f64::NAN, 1.0, 3).is_nan());
     }
 
     #[test]
