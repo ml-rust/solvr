@@ -11,6 +11,10 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 ## [Unreleased]
 
+### Added
+
+- `spatial::icp`: add `IcpAlgorithms` (`estimate_normals`, `register_icp_point_to_plane`), `IcpConfig`, `IcpResult`, and `RigidTransform3D` across CPU, CUDA, and WebGPU backends. Call `estimate_normals` for k-NN PCA normals or `register_icp_point_to_plane` for 3D point-to-plane ICP registration.
+
 ## [0.6.3] - 2026-12-10
 
 ### Added

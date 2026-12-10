@@ -9,6 +9,7 @@ mod delaunay;
 mod distance;
 mod distance_transform;
 mod halfspace_intersection;
+mod icp;
 mod kdtree;
 mod mesh;
 mod procrustes;
