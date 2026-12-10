@@ -74,6 +74,9 @@ pub use traits::icp::{IcpAlgorithms, IcpConfig, IcpResult, RigidTransform3D};
 pub use traits::kdtree::{KDTree, KDTreeAlgorithms, KDTreeOptions, KNNResult, RadiusResult};
 pub use traits::mesh::{Mesh, MeshAlgorithms, SimplificationMethod, SmoothingMethod};
 pub use traits::procrustes::{ProcrustesAlgorithms, ProcrustesResult};
+pub use traits::ransac::{
+    RansacAlgorithms, RansacConfig, RansacCylinder, RansacPlane, RansacSphere,
+};
 pub use traits::rotation::{EulerOrder, Rotation, RotationAlgorithms};
 pub use traits::spherical_voronoi::{SphericalVoronoi, SphericalVoronoiAlgorithms};
 pub use traits::voronoi::{Voronoi, VoronoiAlgorithms};

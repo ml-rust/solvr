@@ -13,6 +13,7 @@ mod icp;
 mod kdtree;
 mod mesh;
 mod procrustes;
+mod ransac;
 mod rotation;
 mod spherical_voronoi;
 mod voronoi;

@@ -22,6 +22,7 @@ mod icp;
 mod kdtree;
 pub mod mesh;
 mod procrustes;
+mod ransac;
 mod rotation;
 mod spherical_voronoi;
 mod voronoi;
@@ -39,6 +40,7 @@ pub use icp::{estimate_normals_impl, register_icp_point_to_plane_impl};
 pub use kdtree::{kdtree_build_impl, kdtree_query_impl, kdtree_query_radius_impl};
 pub use mesh::{mesh_simplify_impl, mesh_smooth_impl, triangulate_polygon_impl};
 pub use procrustes::{orthogonal_procrustes_impl, procrustes_impl};
+pub use ransac::{fit_cylinder_ransac_impl, fit_plane_ransac_impl, fit_sphere_ransac_impl};
 pub use rotation::{
     rotation_apply_impl, rotation_as_euler_impl, rotation_as_matrix_impl, rotation_as_quat_impl,
     rotation_as_rotvec_impl, rotation_compose_impl, rotation_from_axis_angle_impl,

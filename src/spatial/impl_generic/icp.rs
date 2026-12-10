@@ -213,7 +213,7 @@ where
     })
 }
 
-fn validate_points_3d(shape: &[usize], op: &'static str) -> Result<()> {
+pub(super) fn validate_points_3d(shape: &[usize], op: &'static str) -> Result<()> {
     validate_points_2d(shape, op)?;
     if shape[1] != 3 {
         return Err(Error::ShapeMismatch {
@@ -224,7 +224,7 @@ fn validate_points_3d(shape: &[usize], op: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn extract_points_3d<R: Runtime<DType = DType>>(
+pub(super) fn extract_points_3d<R: Runtime<DType = DType>>(
     tensor: &Tensor<R>,
     op: &'static str,
 ) -> Result<Vec<[f64; 3]>> {
@@ -326,7 +326,7 @@ impl SpatialHashGrid {
 }
 
 /// Estimates unit surface normals via local k-NN PCA and 3x3 symmetric Jacobi eigendecomposition.
-fn estimate_pca_normals(points: &[[f64; 3]], k: usize) -> Vec<[f64; 3]> {
+pub(super) fn estimate_pca_normals(points: &[[f64; 3]], k: usize) -> Vec<[f64; 3]> {
     let n = points.len();
     if n == 0 {
         return Vec::new();
@@ -374,8 +374,14 @@ fn estimate_pca_normals(points: &[[f64; 3]], k: usize) -> Vec<[f64; 3]> {
                 }
             }
             if neighbors.len() >= k {
-                found_enough = true;
-                break;
+                neighbors.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
+                neighbors.truncate(k);
+                let kth_d2 = neighbors[k - 1].0;
+                let min_next = (r as f64) * grid.cell_size;
+                if min_next * min_next >= kth_d2 {
+                    found_enough = true;
+                    break;
+                }
             }
         }
         if !found_enough {
@@ -426,7 +432,7 @@ fn estimate_pca_normals(points: &[[f64; 3]], k: usize) -> Vec<[f64; 3]> {
 
 /// Computes the unit eigenvector corresponding to the smallest eigenvalue of a `3x3`
 /// symmetric matrix using exact cyclic Jacobi rotations.
-fn smallest_eigenvector_sym3(mut a: [[f64; 3]; 3]) -> [f64; 3] {
+pub(super) fn smallest_eigenvector_sym3(mut a: [[f64; 3]; 3]) -> [f64; 3] {
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
     for _ in 0..32 {
@@ -540,12 +546,12 @@ fn solve_linear_6x6(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> Option<[f64; 6]> {
 }
 
 #[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(super) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -562,7 +568,7 @@ fn dist_sq3(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 #[inline]
-fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
+pub(super) fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     if len > 1e-15 && len.is_finite() {
         Some([v[0] / len, v[1] / len, v[2] / len])
