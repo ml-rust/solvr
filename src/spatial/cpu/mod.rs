@@ -5,6 +5,7 @@
 
 mod balltree;
 mod convex_hull;
+mod csf;
 mod delaunay;
 mod distance;
 mod distance_transform;

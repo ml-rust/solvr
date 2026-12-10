@@ -5,6 +5,7 @@
 
 pub mod balltree;
 pub mod convex_hull;
+pub mod csf;
 pub mod delaunay;
 pub mod distance;
 pub mod distance_transform;
@@ -20,6 +21,7 @@ pub mod voronoi;
 
 pub use balltree::{BallTree, BallTreeAlgorithms, BallTreeOptions};
 pub use convex_hull::{ConvexHull, ConvexHullAlgorithms};
+pub use csf::{CsfAlgorithms, CsfConfig, CsfResult};
 pub use delaunay::{Delaunay, DelaunayAlgorithms};
 pub use distance::{DistanceAlgorithms, DistanceMetric};
 pub use distance_transform::{DistanceTransformAlgorithms, DistanceTransformMetric};

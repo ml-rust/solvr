@@ -14,6 +14,7 @@
 
 mod balltree;
 mod convex_hull;
+mod csf;
 mod delaunay;
 mod distance;
 pub mod distance_transform;
@@ -30,6 +31,7 @@ mod voronoi;
 // Re-export only what backends need
 pub use balltree::{balltree_build_impl, balltree_query_impl, balltree_query_radius_impl};
 pub use convex_hull::{convex_hull_contains_impl, convex_hull_impl};
+pub use csf::classify_ground_csf_impl;
 pub use delaunay::{delaunay_find_simplex_impl, delaunay_impl, delaunay_vertex_neighbors_impl};
 #[cfg(test)]
 pub(crate) use delaunay::{incircle, orient2d};

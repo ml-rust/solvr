@@ -15,6 +15,7 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 - `spatial::icp`: add `IcpAlgorithms` (`estimate_normals`, `register_icp_point_to_plane`), `IcpConfig`, `IcpResult`, and `RigidTransform3D` across CPU, CUDA, and WebGPU backends. Call `estimate_normals` for k-NN PCA normals or `register_icp_point_to_plane` for 3D point-to-plane ICP registration.
 - `spatial::ransac`: add `RansacAlgorithms` (`fit_plane_ransac`, `fit_cylinder_ransac`, `fit_sphere_ransac`), `RansacConfig`, `RansacPlane`, `RansacCylinder`, and `RansacSphere` across CPU, CUDA, and WebGPU backends. Call `fit_plane_ransac`, `fit_cylinder_ransac`, or `fit_sphere_ransac` for seeded 3D primitive fitting.
+- `spatial::csf`: add `CsfAlgorithms` (`classify_ground_csf`), `CsfConfig`, and `CsfResult` across CPU, CUDA, and WebGPU backends. Call `classify_ground_csf` on a 3D point cloud tensor to separate bare-earth ground and off-ground points.
 
 ## [0.6.3] - 2026-12-10
 

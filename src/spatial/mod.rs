@@ -66,6 +66,7 @@ pub use validation::{
 // Re-export traits and types
 pub use traits::balltree::{BallTree, BallTreeAlgorithms, BallTreeOptions};
 pub use traits::convex_hull::{ConvexHull, ConvexHullAlgorithms};
+pub use traits::csf::{CsfAlgorithms, CsfConfig, CsfResult};
 pub use traits::delaunay::{Delaunay, DelaunayAlgorithms};
 pub use traits::distance::{DistanceAlgorithms, DistanceMetric};
 pub use traits::distance_transform::{DistanceTransformAlgorithms, DistanceTransformMetric};
