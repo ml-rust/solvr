@@ -557,9 +557,9 @@ dependencies = [
 
 [[package]]
 name = "numr"
-version = "1.0.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ecb3fd5fa70e5bb0a149274ae427ddc7c98d97395bf6e1455dcc4dcd5912266"
+checksum = "dff04fdd49b185c70091a9215a2a6b265efda165baee3aab53b7e3d366a6328b"
 dependencies = [
  "bytemuck",
  "cudarc",
