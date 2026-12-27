@@ -46,6 +46,7 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 - Decimation no longer lets aliases through and no longer dulls the band it keeps.
 - Inverse wavelet transforms now return the original signal in one and two dimensions, and Morlet transforms now have an imaginary part.
 - Spectrum scaling of periodograms and Welch estimates now returns the squared amplitude, and spectral windows are now periodic.
+- Two-sided periodograms, Welch estimates and cross spectra now return every frequency in the order of `fftfreq` instead of only the positive half.
 - Lomb-Scargle periodograms no longer return NaN at frequency zero.
 - Procrustes scaling is now optimal when a reflection is ruled out.
 - Interpolating between close rotations now returns a rotation.

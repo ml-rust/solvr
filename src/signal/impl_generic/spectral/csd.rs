@@ -7,7 +7,9 @@ use crate::common::len_1d;
 use crate::signal::impl_generic::helpers::{
     DetrendMode, detrend_tensor_impl, extract_segments_impl,
 };
-use crate::signal::impl_generic::spectral::helpers::generate_window;
+use crate::signal::impl_generic::spectral::helpers::{
+    generate_window, onesided_factors, two_sided_imag_signs, two_sided_source_bins,
+};
 use crate::signal::traits::spectral::{CsdResult, Detrend, PsdScaling, WelchParams};
 use numr::algorithm::fft::{FftAlgorithms, FftNormalization};
 use numr::error::{Error, Result};
@@ -138,9 +140,6 @@ where
     let pxy_sum = client.sum(&pxy_complex, &[0], false)?;
     let pxy_avg = client.div_scalar(&pxy_sum, num_segments as f64)?;
 
-    // Determine output frequencies
-    let n_freqs = nfft / 2 + 1;
-
     // Apply scaling
     let scale = match params.scaling {
         PsdScaling::Density => 1.0 / (params.fs * win_sum_sq),
@@ -157,24 +156,26 @@ where
     let pxy_real_base = client.real(&pxy_scaled)?;
     let pxy_imag_base = client.imag(&pxy_scaled)?;
 
-    // For one-sided, double the non-DC, non-Nyquist components
-    let (pxy_real, pxy_imag) = if params.onesided && n_freqs > 2 {
-        let mut scale_factors = vec![2.0f64; n_freqs];
-        scale_factors[0] = 1.0; // DC
-        if n_freqs > 1 {
-            scale_factors[n_freqs - 1] = 1.0; // Nyquist
-        }
-        let scale_tensor = Tensor::from_slice(&scale_factors, &[n_freqs], &params.device)?;
-        (
-            client.mul(&pxy_real_base, &scale_tensor)?,
-            client.mul(&pxy_imag_base, &scale_tensor)?,
-        )
+    // One-sided: fold the negative frequencies onto the positive bins.
+    // Two-sided: mirror the half spectrum into all `nfft` bins, in
+    // `fftfreq` order. For real signals a mirrored bin is the conjugate.
+    let (pxy_real, pxy_imag, freqs) = if params.onesided {
+        let factors = onesided_factors(nfft);
+        let factors = Tensor::from_slice(&factors, &[factors.len()], &params.device)?;
+        let pxy_real = client.mul(&pxy_real_base, &factors)?;
+        let pxy_imag = client.mul(&pxy_imag_base, &factors)?;
+        let freqs = client.rfftfreq(nfft, 1.0 / params.fs, pxy_real.dtype(), &params.device)?;
+        (pxy_real, pxy_imag, freqs)
     } else {
-        (pxy_real_base, pxy_imag_base)
+        let bins = two_sided_source_bins(nfft);
+        let bins = Tensor::from_slice(&bins, &[nfft], &params.device)?;
+        let signs = two_sided_imag_signs(nfft);
+        let signs = Tensor::from_slice(&signs, &[nfft], &params.device)?;
+        let pxy_real = client.index_select(&pxy_real_base, 0, &bins)?;
+        let pxy_imag = client.mul(&client.index_select(&pxy_imag_base, 0, &bins)?, &signs)?;
+        let freqs = client.fftfreq(nfft, 1.0 / params.fs, pxy_real.dtype(), &params.device)?;
+        (pxy_real, pxy_imag, freqs)
     };
-
-    // Generate frequency bins using rfftfreq
-    let freqs = client.rfftfreq(nfft, 1.0 / params.fs, pxy_real.dtype(), &params.device)?;
 
     Ok(CsdResult {
         freqs,

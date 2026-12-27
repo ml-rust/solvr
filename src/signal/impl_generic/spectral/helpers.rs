@@ -37,3 +37,60 @@ pub fn generate_window<R: Runtime<DType = DType>>(
         SpectralWindow::Custom(w) => Ok(w.clone()),
     }
 }
+
+/// Per-bin factors that fold a two-sided power spectrum of length `nfft`
+/// onto its `nfft / 2 + 1` one-sided bins.
+///
+/// Every bin but DC doubles, since its negative-frequency twin folds onto
+/// it. An even `nfft` keeps the Nyquist bin single, as it has no twin. An
+/// odd `nfft` has no Nyquist bin, so its last bin doubles too.
+pub fn onesided_factors(nfft: usize) -> Vec<f64> {
+    let n_freqs = nfft / 2 + 1;
+    let mut factors = vec![2.0; n_freqs];
+    factors[0] = 1.0;
+    if nfft.is_multiple_of(2) {
+        factors[n_freqs - 1] = 1.0;
+    }
+    factors
+}
+
+/// For each bin of a two-sided spectrum of length `nfft`, in `fftfreq`
+/// order, the one-sided bin that holds its value. Bin `k` past the
+/// one-sided half mirrors bin `nfft - k`.
+pub fn two_sided_source_bins(nfft: usize) -> Vec<i64> {
+    let n_freqs = nfft / 2 + 1;
+    (0..nfft)
+        .map(|k| if k < n_freqs { k } else { nfft - k } as i64)
+        .collect()
+}
+
+/// For each bin of a two-sided spectrum of length `nfft`, `-1` on a
+/// mirrored negative-frequency bin and `1` elsewhere. The cross spectrum of
+/// real signals is conjugate there, so its imaginary part flips sign.
+pub fn two_sided_imag_signs(nfft: usize) -> Vec<f64> {
+    let n_freqs = nfft / 2 + 1;
+    (0..nfft)
+        .map(|k| if k < n_freqs { 1.0 } else { -1.0 })
+        .collect()
+}
+
+#[cfg(test)]
+mod side_tests {
+    use super::*;
+
+    #[test]
+    fn odd_lengths_double_the_last_bin() {
+        assert_eq!(onesided_factors(8), [1.0, 2.0, 2.0, 2.0, 1.0]);
+        assert_eq!(onesided_factors(7), [1.0, 2.0, 2.0, 2.0]);
+        assert_eq!(onesided_factors(3), [1.0, 2.0]);
+        assert_eq!(onesided_factors(2), [1.0, 1.0]);
+        assert_eq!(onesided_factors(1), [1.0]);
+    }
+
+    #[test]
+    fn two_sided_bins_mirror_the_half_spectrum() {
+        assert_eq!(two_sided_source_bins(6), [0, 1, 2, 3, 2, 1]);
+        assert_eq!(two_sided_source_bins(5), [0, 1, 2, 2, 1]);
+        assert_eq!(two_sided_imag_signs(5), [1.0, 1.0, 1.0, -1.0, -1.0]);
+    }
+}

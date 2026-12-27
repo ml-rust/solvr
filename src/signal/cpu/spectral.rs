@@ -383,4 +383,96 @@ mod tests {
             "Spectrum over density should be {expected}, got {ratio}"
         );
     }
+
+    /// Welch parameters that split `x` into whole, unwindowed segments of 8
+    /// samples, so Parseval's theorem holds exactly.
+    fn eight_sample_params(device: &CpuDevice, onesided: bool) -> WelchParams<CpuRuntime> {
+        let mut params = WelchParams::new(device.clone())
+            .with_fs(10.0)
+            .with_nperseg(8)
+            .with_noverlap(0)
+            .with_window(SpectralWindow::Rectangular);
+        params.detrend = Detrend::None;
+        params.scaling = PsdScaling::Density;
+        params.onesided = onesided;
+        params
+    }
+
+    fn uneven_signal(n: usize, phase: f64) -> Vec<f64> {
+        (0..n)
+            .map(|i| (0.7 * i as f64 + phase).sin() + 0.3 * (2.1 * i as f64).cos() + 0.1)
+            .collect()
+    }
+
+    /// The density summed over the bins times the bin width is the mean
+    /// power, one-sided and two-sided.
+    #[test]
+    fn densities_keep_the_signal_power_on_both_sides() {
+        let (client, device) = setup();
+        let signal = uneven_signal(64, 0.0);
+        let power = signal.iter().map(|v| v * v).sum::<f64>() / signal.len() as f64;
+        let x = Tensor::from_slice(&signal, &[signal.len()], &device).unwrap();
+        for onesided in [true, false] {
+            let result = client
+                .welch(&x, eight_sample_params(&device, onesided))
+                .unwrap();
+            let psd: Vec<f64> = result.psd.to_vec();
+            assert_eq!(psd.len(), if onesided { 5 } else { 8 });
+            let total = psd.iter().sum::<f64>() * 10.0 / 8.0;
+            assert!(
+                (total - power).abs() < 1e-12 * power,
+                "onesided={onesided}: {total} against {power}"
+            );
+        }
+    }
+
+    /// A two-sided result has `nfft` bins in `fftfreq` order, each negative
+    /// frequency equal to its positive twin.
+    #[test]
+    fn two_sided_welch_mirrors_the_half_spectrum() {
+        let (client, device) = setup();
+        let signal = uneven_signal(64, 0.4);
+        let x = Tensor::from_slice(&signal, &[64], &device).unwrap();
+        let mut params = WelchParams::new(device.clone())
+            .with_fs(8.0)
+            .with_nperseg(16);
+        params.onesided = false;
+        let result = client.welch(&x, params).unwrap();
+        let freqs: Vec<f64> = result.freqs.to_vec();
+        let psd: Vec<f64> = result.psd.to_vec();
+        assert_eq!(freqs.len(), 16);
+        assert_eq!(freqs[8], -4.0);
+        assert_eq!(freqs[15], -0.5);
+        for k in 1..8 {
+            assert_eq!(psd[16 - k], psd[k], "bin {k}");
+        }
+    }
+
+    /// A two-sided cross spectrum of real signals is conjugate at the
+    /// negative frequencies, and its sum over x with itself is the power.
+    #[test]
+    fn two_sided_csd_is_conjugate_at_negative_frequencies() {
+        let (client, device) = setup();
+        let a = uneven_signal(64, 0.0);
+        let b = uneven_signal(64, 1.3);
+        let x = Tensor::from_slice(&a, &[64], &device).unwrap();
+        let y = Tensor::from_slice(&b, &[64], &device).unwrap();
+        let result = client
+            .csd(&x, &y, eight_sample_params(&device, false))
+            .unwrap();
+        let re: Vec<f64> = result.pxy_real.to_vec();
+        let im: Vec<f64> = result.pxy_imag.to_vec();
+        assert_eq!(re.len(), 8);
+        for k in 1..4 {
+            assert_eq!(re[8 - k], re[k], "real bin {k}");
+            assert_eq!(im[8 - k], -im[k], "imaginary bin {k}");
+            assert!(im[k].abs() > 1e-6, "bin {k} carries a phase");
+        }
+        let onesided = client
+            .csd(&x, &y, eight_sample_params(&device, true))
+            .unwrap();
+        let folded: Vec<f64> = onesided.pxy_real.to_vec();
+        let mirrored_sum = re.iter().sum::<f64>();
+        assert!((folded.iter().sum::<f64>() - mirrored_sum).abs() < 1e-12);
+    }
 }

@@ -4,7 +4,9 @@
 use crate::DType;
 
 use crate::signal::impl_generic::helpers::{DetrendMode, detrend_tensor_impl, power_spectrum_impl};
-use crate::signal::impl_generic::spectral::helpers::generate_window;
+use crate::signal::impl_generic::spectral::helpers::{
+    generate_window, onesided_factors, two_sided_source_bins,
+};
 use crate::signal::traits::spectral::{Detrend, PeriodogramParams, PeriodogramResult, PsdScaling};
 use numr::algorithm::fft::{FftAlgorithms, FftNormalization};
 use numr::error::{Error, Result};
@@ -77,9 +79,6 @@ where
     // Compute power spectrum: |FFT|²
     let power = power_spectrum_impl(client, &fft_result)?;
 
-    // Determine output frequencies
-    let n_freqs = nfft / 2 + 1;
-
     // Apply scaling
     let scale = match params.scaling {
         PsdScaling::Density => 1.0 / (params.fs * win_sum_sq),
@@ -92,22 +91,22 @@ where
 
     let psd_scaled = client.mul_scalar(&power, scale)?;
 
-    // For one-sided, double the non-DC, non-Nyquist components
-    let psd_final = if params.onesided && n_freqs > 2 {
-        // Create scaling mask: [1, 2, 2, ..., 2, 1] for DC and Nyquist = 1, others = 2
-        let mut scale_factors = vec![2.0f64; n_freqs];
-        scale_factors[0] = 1.0; // DC
-        if n_freqs > 1 {
-            scale_factors[n_freqs - 1] = 1.0; // Nyquist
-        }
-        let scale_tensor = Tensor::from_slice(&scale_factors, &[n_freqs], &params.device)?;
-        client.mul(&psd_scaled, &scale_tensor)?
+    // One-sided: fold the negative frequencies onto the positive bins.
+    // Two-sided: mirror the half spectrum into all `nfft` bins, in
+    // `fftfreq` order. A real signal's spectrum is symmetric.
+    let (psd_final, freqs) = if params.onesided {
+        let factors = onesided_factors(nfft);
+        let factors = Tensor::from_slice(&factors, &[factors.len()], &params.device)?;
+        let psd_final = client.mul(&psd_scaled, &factors)?;
+        let freqs = client.rfftfreq(nfft, 1.0 / params.fs, psd_final.dtype(), &params.device)?;
+        (psd_final, freqs)
     } else {
-        psd_scaled
+        let bins = two_sided_source_bins(nfft);
+        let bins = Tensor::from_slice(&bins, &[nfft], &params.device)?;
+        let psd_final = client.index_select(&psd_scaled, 0, &bins)?;
+        let freqs = client.fftfreq(nfft, 1.0 / params.fs, psd_final.dtype(), &params.device)?;
+        (psd_final, freqs)
     };
-
-    // Generate frequency bins using rfftfreq
-    let freqs = client.rfftfreq(nfft, 1.0 / params.fs, psd_final.dtype(), &params.device)?;
 
     Ok(PeriodogramResult {
         freqs,
