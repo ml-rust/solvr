@@ -27,7 +27,8 @@ pub trait DwtAlgorithms<R: Runtime<DType = DType>> {
     ///
     /// # Returns
     ///
-    /// [`DwtResult`] containing approximation and detail coefficients.
+    /// [`DwtResult`] containing `(n + filter - 1) / 2` approximation and as many
+    /// detail coefficients, as PyWavelets lays them out.
     fn dwt(&self, x: &Tensor<R>, wavelet: &Wavelet, mode: ExtensionMode) -> Result<DwtResult<R>>;
 
     /// Compute inverse discrete wavelet transform.
@@ -38,6 +39,9 @@ pub trait DwtAlgorithms<R: Runtime<DType = DType>> {
     /// ```text
     /// x = conv(upsample(cA), rec_lo) + conv(upsample(cD), rec_hi)
     /// ```
+    ///
+    /// Gives the signal of `dwt` back for every mode. A signal of odd length
+    /// comes back with one sample more at its end.
     fn idwt(
         &self,
         coeffs: &DwtResult<R>,
@@ -111,11 +115,11 @@ pub enum ExtensionMode {
     Zero,
     /// Constant extension (replicate boundary values).
     Constant,
-    /// Symmetric extension (mirror at boundaries).
+    /// Symmetric extension (mirror at boundaries, the edge sample repeated).
     Symmetric,
     /// Periodic extension.
     Periodic,
-    /// Smooth extension (using polynomial extrapolation).
+    /// Smooth extension (the line through the two samples at the edge).
     Smooth,
 }
 

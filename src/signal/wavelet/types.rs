@@ -1,6 +1,6 @@
 //! Wavelet types and families.
 
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 /// Wavelet family enumeration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,18 +37,12 @@ pub struct Wavelet {
 
 impl Wavelet {
     /// Create a wavelet from a family specification.
+    ///
+    /// Filters exist for Haar, Daubechies 1 to 4, Symlet 2 to 4 and Coiflet 1
+    /// to 2. Any other wavelet gets empty filters, which the discrete
+    /// transforms refuse.
     pub fn new(family: WaveletFamily) -> Self {
-        let (dec_lo, dec_hi, rec_lo, rec_hi) = match family {
-            WaveletFamily::Haar => haar_coefficients(),
-            WaveletFamily::Daubechies(n) => daubechies_coefficients(n),
-            WaveletFamily::Symlet(n) => symlet_coefficients(n),
-            WaveletFamily::Coiflet(n) => coiflet_coefficients(n),
-            WaveletFamily::Morlet | WaveletFamily::MexicanHat => {
-                // CWT wavelets don't have discrete filter coefficients
-                // Use empty vectors; CWT uses continuous wavelet function
-                (vec![], vec![], vec![], vec![])
-            }
-        };
+        let (dec_lo, dec_hi, rec_lo, rec_hi) = orthogonal_filter_bank(scaling_filter(family));
 
         Self {
             family,
@@ -72,22 +66,13 @@ impl Wavelet {
         )
     }
 
-    /// Evaluate CWT wavelet at given points.
+    /// Evaluate the real part of a CWT wavelet at given points.
     /// For discrete wavelets, returns None.
     pub fn evaluate(&self, t: &[f64], scale: f64) -> Option<Vec<f64>> {
         match self.family {
             WaveletFamily::Morlet => {
-                // Morlet wavelet: exp(-t^2/2) * cos(5t)
-                let omega = 5.0;
-                Some(
-                    t.iter()
-                        .map(|&ti| {
-                            let x = ti / scale;
-                            let envelope = (-x * x / 2.0).exp();
-                            envelope * (omega * x).cos() / scale.sqrt()
-                        })
-                        .collect(),
-                )
+                // Morlet wavelet: exp(-t^2/2) * exp(5it)
+                Some(morlet(t, scale, f64::cos))
             }
             WaveletFamily::MexicanHat => {
                 // Mexican Hat (Ricker): (1 - t^2) * exp(-t^2/2)
@@ -106,80 +91,61 @@ impl Wavelet {
             _ => None,
         }
     }
+
+    /// The real and imaginary parts of a CWT wavelet at given points. The
+    /// Mexican hat has no imaginary part. For discrete wavelets, returns None.
+    pub fn evaluate_complex(&self, t: &[f64], scale: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+        let real = self.evaluate(t, scale)?;
+        let imaginary = match self.family {
+            WaveletFamily::Morlet => morlet(t, scale, f64::sin),
+            _ => vec![0.0; t.len()],
+        };
+        Some((real, imaginary))
+    }
 }
 
-/// Generate Haar wavelet coefficients.
-fn haar_coefficients() -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    let sqrt2_inv = 1.0 / 2.0_f64.sqrt();
-    let dec_lo = vec![sqrt2_inv, sqrt2_inv];
-    let dec_hi = vec![sqrt2_inv, -sqrt2_inv];
-    let rec_lo = vec![sqrt2_inv, sqrt2_inv];
-    let rec_hi = vec![-sqrt2_inv, sqrt2_inv];
-    (dec_lo, dec_hi, rec_lo, rec_hi)
+/// A Morlet wavelet's envelope times a wave of 5 rad per unit of scale.
+fn morlet(t: &[f64], scale: f64, wave: fn(f64) -> f64) -> Vec<f64> {
+    t.iter()
+        .map(|&ti| {
+            let x = ti / scale;
+            (-x * x / 2.0).exp() * wave(5.0 * x) / scale.sqrt()
+        })
+        .collect()
 }
 
-/// Generate Daubechies wavelet coefficients.
-fn daubechies_coefficients(order: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    // Daubechies coefficients for common orders
-    let coeffs = match order {
-        1 => vec![1.0 / 2.0_f64.sqrt(), 1.0 / 2.0_f64.sqrt()], // Same as Haar
-        2 => vec![
-            0.48296291314469025,
-            0.836516303737469,
-            0.22414386804185735,
-            -0.12940952255092145,
+/// The low-pass reconstruction filter of a discrete wavelet, or none for an
+/// order not listed.
+fn scaling_filter(family: WaveletFamily) -> Vec<f64> {
+    let mirrored = |taps: &[f64]| taps.iter().rev().copied().collect();
+    match family {
+        WaveletFamily::Haar | WaveletFamily::Daubechies(1) => vec![FRAC_1_SQRT_2; 2],
+        // Of orders 2 and 3 the symlets are the Daubechies wavelets.
+        WaveletFamily::Daubechies(2) | WaveletFamily::Symlet(2) => vec![
+            0.48296291314453416,
+            0.8365163037378079,
+            0.2241438680420134,
+            -0.12940952255126037,
         ],
-        3 => vec![
-            0.3326705529509569,
-            0.8068915093133388,
-            0.4598775021193313,
-            -0.13501102001039084,
-            -0.08544127388224149,
-            0.035226291882100656,
+        WaveletFamily::Daubechies(3) | WaveletFamily::Symlet(3) => vec![
+            0.3326705529500826,
+            0.8068915093110928,
+            0.4598775021184915,
+            -0.1350110200102546,
+            -0.0854412738820267,
+            0.0352262918857095,
         ],
-        4 => vec![
-            0.23037781330885523,
-            0.7148465705525415,
-            0.6308807679295904,
-            -0.02798376941698385,
-            -0.18703481171888114,
-            0.030841381835986965,
-            0.032883011666982945,
-            -0.010597401784997278,
+        WaveletFamily::Daubechies(4) => vec![
+            0.2303778133088965,
+            0.7148465705529157,
+            0.6308807679298589,
+            -0.0279837694168599,
+            -0.1870348117190931,
+            0.0308413818355607,
+            0.0328830116668852,
+            -0.0105974017850690,
         ],
-        _ => {
-            // For unsupported orders, fall back to db2
-            vec![
-                0.48296291314469025,
-                0.836516303737469,
-                0.22414386804185735,
-                -0.12940952255092145,
-            ]
-        }
-    };
-
-    orthogonal_filter_bank(&coeffs)
-}
-
-/// Generate Symlet wavelet coefficients.
-fn symlet_coefficients(order: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    // Symlet coefficients (near-symmetric Daubechies)
-    let coeffs = match order {
-        2 => vec![
-            -0.12940952255092145,
-            0.22414386804185735,
-            0.836516303737469,
-            0.48296291314469025,
-        ],
-        3 => vec![
-            0.035226291882100656,
-            -0.08544127388224149,
-            -0.13501102001039084,
-            0.4598775021193313,
-            0.8068915093133388,
-            0.3326705529509569,
-        ],
-        4 => vec![
+        WaveletFamily::Symlet(4) => mirrored(&[
             -0.07576571478927333,
             -0.02963552764599851,
             0.49761866763201545,
@@ -188,34 +154,16 @@ fn symlet_coefficients(order: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)
             -0.09921954357684722,
             -0.012603967262037833,
             0.0322231006040427,
-        ],
-        _ => {
-            // Fall back to sym2
-            vec![
-                -0.12940952255092145,
-                0.22414386804185735,
-                0.836516303737469,
-                0.48296291314469025,
-            ]
-        }
-    };
-
-    orthogonal_filter_bank(&coeffs)
-}
-
-/// Generate Coiflet wavelet coefficients.
-fn coiflet_coefficients(order: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    // Coiflet coefficients
-    let coeffs = match order {
-        1 => vec![
+        ]),
+        WaveletFamily::Coiflet(1) => mirrored(&[
             -0.01565572813546454,
             -0.0727326195128539,
             0.38486484686420286,
             0.8525720202122554,
-            0.337_897_662_457_809_2,
+            0.3378976624578092,
             -0.0727326195128539,
-        ],
-        2 => vec![
+        ]),
+        WaveletFamily::Coiflet(2) => mirrored(&[
             -0.0007205494453645122,
             -0.0018232088707029932,
             0.0056114348193944995,
@@ -228,39 +176,20 @@ fn coiflet_coefficients(order: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>
             -0.06737255472196302,
             -0.04146493678175915,
             0.016387336463522112,
-        ],
-        _ => {
-            // Fall back to coif1
-            vec![
-                -0.01565572813546454,
-                -0.0727326195128539,
-                0.38486484686420286,
-                0.8525720202122554,
-                0.337_897_662_457_809_2,
-                -0.0727326195128539,
-            ]
-        }
-    };
-
-    orthogonal_filter_bank(&coeffs)
+        ]),
+        _ => vec![],
+    }
 }
 
-/// Create orthogonal filter bank from low-pass coefficients.
-fn orthogonal_filter_bank(lo: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    let _n = lo.len();
-    let dec_lo = lo.to_vec();
-
-    // High-pass decomposition: alternating flip
-    let dec_hi: Vec<f64> = lo
+/// The orthogonal filter bank of a low-pass reconstruction filter, laid out as
+/// PyWavelets lays it out.
+fn orthogonal_filter_bank(rec_lo: Vec<f64>) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let dec_lo: Vec<f64> = rec_lo.iter().rev().copied().collect();
+    let rec_hi: Vec<f64> = dec_lo
         .iter()
         .enumerate()
-        .map(|(i, &c)| if i % 2 == 0 { -c } else { c })
-        .rev()
+        .map(|(i, &c)| if i % 2 == 0 { c } else { -c })
         .collect();
-
-    // Reconstruction filters are time-reversed
-    let rec_lo: Vec<f64> = lo.iter().rev().cloned().collect();
-    let rec_hi: Vec<f64> = dec_hi.iter().rev().cloned().collect();
-
+    let dec_hi: Vec<f64> = rec_hi.iter().rev().copied().collect();
     (dec_lo, dec_hi, rec_lo, rec_hi)
 }

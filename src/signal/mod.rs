@@ -100,7 +100,8 @@ pub use traits::spectral::{
 };
 pub use traits::{ConvolutionAlgorithms, SpectrogramAlgorithms, StftAlgorithms};
 pub use wavelet::{
-    CwtAlgorithms, CwtResult, DwtAlgorithms, DwtResult, WavedecResult, Wavelet, WaveletFamily,
+    CwtAlgorithms, CwtResult, Dwt2dResult, DwtAlgorithms, DwtResult, ExtensionMode, WavedecResult,
+    Wavelet, WaveletFamily,
 };
 
 // Re-export filter types and traits
