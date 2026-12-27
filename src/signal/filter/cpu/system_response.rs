@@ -12,14 +12,14 @@
 //! Each output y[n] depends on the previous output y[n-1]. This data dependency
 //! makes parallelization impossible - GPU acceleration provides ZERO benefit.
 
-use crate::common::host_vec;
+use super::state_space::normalized;
+use crate::common::tensor_of;
 use crate::signal::filter::traits::system_response::{
     ImpulseResponse, StepResponse, SystemResponseAlgorithms,
 };
 use crate::signal::filter::types::TransferFunction;
 use numr::error::{Error, Result};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
-use numr::tensor::Tensor;
 
 impl SystemResponseAlgorithms<CpuRuntime> for CpuClient {
     fn impulse(
@@ -58,31 +58,7 @@ fn impulse_impl(
         });
     }
 
-    // Get filter coefficients (CPU memory - no transfer)
-    let b_data: Vec<f64> = host_vec(&tf.b)?;
-    let a_data: Vec<f64> = host_vec(&tf.a)?;
-
-    let nb = b_data.len();
-    let na = a_data.len();
-    let nfilt = nb.max(na);
-
-    // Normalize by a[0]
-    let a0 = a_data[0];
-    if a0.abs() < 1e-30 {
-        return Err(Error::InvalidArgument {
-            arg: "a",
-            reason: "Leading denominator coefficient cannot be zero".to_string(),
-        });
-    }
-
-    let b_norm: Vec<f64> = b_data.iter().map(|&x| x / a0).collect();
-    let a_norm: Vec<f64> = a_data.iter().map(|&x| x / a0).collect();
-
-    // Pad coefficients to same length
-    let mut b_pad = vec![0.0; nfilt];
-    let mut a_pad = vec![0.0; nfilt];
-    b_pad[..nb].copy_from_slice(&b_norm);
-    a_pad[..na].copy_from_slice(&a_norm);
+    let (b_pad, a_pad) = padded(tf)?;
 
     // Create impulse input: [1, 0, 0, 0, ...]
     let mut x = vec![0.0; n];
@@ -95,8 +71,8 @@ fn impulse_impl(
     let t: Vec<f64> = (0..n).map(|i| i as f64).collect();
 
     Ok(ImpulseResponse {
-        t: Tensor::from_slice(&t, &[n], device)?,
-        y: Tensor::from_slice(&y, &[n], device)?,
+        t: tensor_of(&t, &[n], tf.b.dtype(), device)?,
+        y: tensor_of(&y, &[n], tf.b.dtype(), device)?,
     })
 }
 
@@ -113,31 +89,7 @@ fn step_impl(
         });
     }
 
-    // Get filter coefficients (CPU memory - no transfer)
-    let b_data: Vec<f64> = host_vec(&tf.b)?;
-    let a_data: Vec<f64> = host_vec(&tf.a)?;
-
-    let nb = b_data.len();
-    let na = a_data.len();
-    let nfilt = nb.max(na);
-
-    // Normalize by a[0]
-    let a0 = a_data[0];
-    if a0.abs() < 1e-30 {
-        return Err(Error::InvalidArgument {
-            arg: "a",
-            reason: "Leading denominator coefficient cannot be zero".to_string(),
-        });
-    }
-
-    let b_norm: Vec<f64> = b_data.iter().map(|&x| x / a0).collect();
-    let a_norm: Vec<f64> = a_data.iter().map(|&x| x / a0).collect();
-
-    // Pad coefficients to same length
-    let mut b_pad = vec![0.0; nfilt];
-    let mut a_pad = vec![0.0; nfilt];
-    b_pad[..nb].copy_from_slice(&b_norm);
-    a_pad[..na].copy_from_slice(&a_norm);
+    let (b_pad, a_pad) = padded(tf)?;
 
     // Create step input: [1, 1, 1, 1, ...]
     let x = vec![1.0; n];
@@ -149,9 +101,18 @@ fn step_impl(
     let t: Vec<f64> = (0..n).map(|i| i as f64).collect();
 
     Ok(StepResponse {
-        t: Tensor::from_slice(&t, &[n], device)?,
-        y: Tensor::from_slice(&y, &[n], device)?,
+        t: tensor_of(&t, &[n], tf.b.dtype(), device)?,
+        y: tensor_of(&y, &[n], tf.b.dtype(), device)?,
     })
+}
+
+/// The normalized coefficients `(b, a)`, padded with zeros to one length.
+fn padded(tf: &TransferFunction<CpuRuntime>) -> Result<(Vec<f64>, Vec<f64>)> {
+    let (mut b, mut a) = normalized(tf)?;
+    let len = b.len().max(a.len());
+    b.resize(len, 0.0);
+    a.resize(len, 0.0);
+    Ok((b, a))
 }
 
 /// Apply IIR filter using Direct Form II Transposed.
@@ -188,6 +149,7 @@ fn apply_filter(b: &[f64], a: &[f64], x: &[f64]) -> Vec<f64> {
 mod tests {
     use super::*;
     use numr::runtime::cpu::CpuDevice;
+    use numr::tensor::Tensor;
 
     fn setup() -> (CpuClient, CpuDevice) {
         let device = CpuDevice::new();

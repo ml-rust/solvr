@@ -1,6 +1,7 @@
 //! Every signal function takes 32-bit signals on the CPU and agrees with its 64-bit result.
 use numr::prelude::*;
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
+use solvr::signal::filter::*;
 use solvr::signal::traits::{extrema::*, medfilt::*, wiener::*};
 use solvr::signal::*;
 type T = Tensor<CpuRuntime>;
@@ -384,6 +385,74 @@ fn signal_functions_agree_in_both_precisions() {
             Box::new(move |c, d| {
                 let r = c.csd(&x(d), &b_long(d), other_params())?;
                 Ok(vec![r.freqs, r.pxy_real, r.pxy_imag])
+            }),
+        ),
+        (
+            "transfer function conversions",
+            Box::new(move |c, d| {
+                let tf = || TransferFunction::new(b(d), a(d));
+                let zpk = c.tf2zpk(&tf())?;
+                let back = c.zpk2tf(&zpk)?;
+                let sections = c.tf2sos(&tf(), None)?.sections;
+                Ok(vec![
+                    zpk.zeros_real,
+                    zpk.zeros_imag,
+                    zpk.poles_real,
+                    zpk.poles_imag,
+                    back.b,
+                    back.a,
+                    sections,
+                ])
+            }),
+        ),
+        (
+            "section conversions",
+            Box::new(move |c, d| {
+                let tf = c.sos2tf(&sos(d))?;
+                let zpk = c.sos2zpk(&sos(d))?;
+                let sections = c.zpk2sos(&zpk, None)?.sections;
+                Ok(vec![tf.b, tf.a, zpk.poles_real, zpk.poles_imag, sections])
+            }),
+        ),
+        (
+            "state space",
+            Box::new(move |c, d| {
+                let ss = c.tf2ss(&TransferFunction::new(b(d), a(d)))?;
+                let tf = c.ss2tf(&ss)?;
+                let run = c.dlsim_ss(&ss, &x(d), None, &CpuDevice::new())?;
+                Ok(vec![
+                    ss.a, ss.b, ss.c, ss.d, tf.b, tf.a, run.t, run.y, run.x,
+                ])
+            }),
+        ),
+        (
+            "impulse and step",
+            Box::new(move |c, d| {
+                let tf = TransferFunction::new(b(d), a(d));
+                let impulse = c.impulse(&tf, 20, &CpuDevice::new())?;
+                let step = c.step(&tf, 20, &CpuDevice::new())?;
+                Ok(vec![impulse.t, impulse.y, step.t, step.y])
+            }),
+        ),
+        (
+            "freqs",
+            Box::new(move |c, d| {
+                let w = mk(vec![0.1, 0.5, 1.0, 3.0], &[4], d);
+                let r = c.freqs(&b(d), &a(d), &w, &CpuDevice::new())?;
+                Ok(vec![
+                    r.magnitude()?,
+                    r.phase()?,
+                    r.magnitude_db()?,
+                    r.h_real,
+                    r.h_imag,
+                ])
+            }),
+        ),
+        (
+            "minimum_phase",
+            Box::new(move |c, d| {
+                let h = mk(vec![0.1, 0.25, 0.4, 0.25, 0.1], &[5], d);
+                Ok(vec![c.minimum_phase(&h)?])
             }),
         ),
         (

@@ -6,7 +6,7 @@
 //! 3. Algorithms involve sequential operations (sinc computation, interpolation)
 //! 4. GPU transfer overhead far exceeds computation time
 
-use crate::common::host_vec;
+use crate::common::{host_f64, host_vec, tensor_of};
 use crate::signal::filter::traits::fir_design::{FirDesignAlgorithms, FirWindow};
 use crate::signal::filter::types::FilterType;
 use crate::window::generate_kaiser_f64;
@@ -250,7 +250,7 @@ fn minimum_phase_cpu(client: &CpuClient, h: &Tensor<CpuRuntime>) -> Result<Tenso
         });
     }
     let device = h.device();
-    let taps: Vec<f64> = host_vec(h)?;
+    let taps = host_f64(h)?;
     let n = taps.len();
     if taps.iter().all(|&v| v == 0.0) || taps.iter().any(|v| !v.is_finite()) {
         return Err(Error::InvalidArgument {
@@ -297,7 +297,7 @@ fn minimum_phase_cpu(client: &CpuClient, h: &Tensor<CpuRuntime>) -> Result<Tenso
         .collect();
     let mut short = inverse(&response)?;
     short.truncate(n.div_ceil(2));
-    Tensor::from_slice(&short, &[short.len()], device)
+    tensor_of(&short, &[short.len()], h.dtype(), device)
 }
 
 // ============================================================================

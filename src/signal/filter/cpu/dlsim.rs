@@ -12,7 +12,8 @@
 //! Each state x[k+1] depends on the previous state x[k]. This data dependency
 //! makes parallelization impossible - GPU acceleration provides ZERO benefit.
 
-use crate::common::host_vec;
+use super::state_space::Matrices;
+use crate::common::{host_f64, tensor_of};
 use crate::signal::filter::traits::conversions::FilterConversions;
 use crate::signal::filter::traits::lti_system::{DiscreteTimeLtiAlgorithms, DlsimResult};
 use crate::signal::filter::traits::state_space::StateSpaceConversions;
@@ -75,89 +76,77 @@ fn dlsim_ss_impl(
     x0: Option<&Tensor<CpuRuntime>>,
     device: &<CpuRuntime as numr::runtime::Runtime>::Device,
 ) -> Result<DlsimResult<CpuRuntime>> {
-    let n_states = ss.num_states();
-    let u_data: Vec<f64> = host_vec(u)?;
-    let n_samples = u_data.len();
-
-    if n_samples == 0 {
+    let Matrices {
+        states,
+        inputs,
+        outputs,
+        a,
+        b,
+        c,
+        d,
+    } = Matrices::read(ss)?;
+    let dtype = u.dtype();
+    let samples = match *u.shape() {
+        [samples] if inputs == 1 => samples,
+        [samples, columns] if columns == inputs => samples,
+        _ => {
+            return Err(Error::InvalidArgument {
+                arg: "u",
+                reason: format!(
+                    "expected [n_samples, {inputs}] for a system of {inputs} inputs, got {:?}",
+                    u.shape()
+                ),
+            });
+        }
+    };
+    if samples == 0 {
         return Err(Error::InvalidArgument {
             arg: "u",
             reason: "Input signal cannot be empty".to_string(),
         });
     }
-
-    // Handle zero-state system (just feedthrough)
-    if n_states == 0 {
-        let d_data: Vec<f64> = host_vec(&ss.d)?;
-        let d_val = if d_data.is_empty() { 0.0 } else { d_data[0] };
-
-        let y: Vec<f64> = u_data.iter().map(|&ui| d_val * ui).collect();
-        let t: Vec<f64> = (0..n_samples).map(|i| i as f64).collect();
-
-        return Ok(DlsimResult {
-            t: Tensor::from_slice(&t, &[n_samples], device)?,
-            y: Tensor::from_slice(&y, &[n_samples], device)?,
-            x: Tensor::zeros(&[n_samples, 0], u.dtype(), device)?,
+    let mut x = match x0 {
+        Some(x0) => host_f64(x0)?,
+        None => vec![0.0; states],
+    };
+    if x.len() != states {
+        return Err(Error::InvalidArgument {
+            arg: "x0",
+            reason: format!("Initial state must have {states} elements"),
         });
     }
 
-    // Get state-space matrices (CPU memory - no transfer)
-    let a_data: Vec<f64> = host_vec(&ss.a)?;
-    let b_data: Vec<f64> = host_vec(&ss.b)?;
-    let c_data: Vec<f64> = host_vec(&ss.c)?;
-    let d_data: Vec<f64> = host_vec(&ss.d)?;
-
-    // Initialize state
-    let mut x = if let Some(x0_tensor) = x0 {
-        let x0_data: Vec<f64> = host_vec(x0_tensor)?;
-        if x0_data.len() != n_states {
-            return Err(Error::InvalidArgument {
-                arg: "x0",
-                reason: format!("Initial state must have {} elements", n_states),
-            });
-        }
-        x0_data
-    } else {
-        vec![0.0; n_states]
+    // One row of a matrix times a vector.
+    let dot = |matrix: &[f64], row: usize, v: &[f64]| -> f64 {
+        let columns = v.len();
+        let row = &matrix[row * columns..(row + 1) * columns];
+        row.iter().zip(v).map(|(m, v)| m * v).sum()
     };
-
-    // Allocate output arrays
-    let mut y_out = Vec::with_capacity(n_samples);
-    let mut x_out = Vec::with_capacity(n_samples * n_states);
-
-    // Simulate system (sequential by necessity)
-    for &uk in &u_data {
+    let mut y_out = Vec::with_capacity(samples * outputs);
+    let mut x_out = Vec::with_capacity(samples * states);
+    // A system without inputs still takes every step.
+    let u = host_f64(u)?;
+    for k in 0..samples {
+        let uk = &u[k * inputs..(k + 1) * inputs];
         // Output: y[k] = C * x[k] + D * u[k]
-        let mut yk = 0.0;
-        for i in 0..n_states {
-            yk += c_data[i] * x[i];
-        }
-        if !d_data.is_empty() {
-            yk += d_data[0] * uk;
-        }
-        y_out.push(yk);
-
-        // Store current state
+        y_out.extend((0..outputs).map(|i| dot(&c, i, &x) + dot(&d, i, uk)));
         x_out.extend_from_slice(&x);
-
         // State update: x[k+1] = A * x[k] + B * u[k]
-        let mut x_new = vec![0.0; n_states];
-        for i in 0..n_states {
-            for j in 0..n_states {
-                x_new[i] += a_data[i * n_states + j] * x[j];
-            }
-            x_new[i] += b_data[i] * uk;
-        }
-        x = x_new;
+        x = (0..states)
+            .map(|i| dot(&a, i, &x) + dot(&b, i, uk))
+            .collect();
     }
 
-    // Create time indices
-    let t: Vec<f64> = (0..n_samples).map(|i| i as f64).collect();
-
+    let t: Vec<f64> = (0..samples).map(|i| i as f64).collect();
+    let tensor = |values: &[f64], shape: &[usize]| tensor_of(values, shape, dtype, device);
     Ok(DlsimResult {
-        t: Tensor::from_slice(&t, &[n_samples], device)?,
-        y: Tensor::from_slice(&y_out, &[n_samples], device)?,
-        x: Tensor::from_slice(&x_out, &[n_samples, n_states], device)?,
+        t: tensor(&t, &[samples])?,
+        y: if outputs == 1 {
+            tensor(&y_out, &[samples])?
+        } else {
+            tensor(&y_out, &[samples, outputs])?
+        },
+        x: tensor(&x_out, &[samples, states])?,
     })
 }
 

@@ -23,6 +23,11 @@ pub trait DiscreteTimeLtiAlgorithms<R: Runtime<DType = DType>> {
     /// y[k]   = C·x[k] + D·u[k]
     /// ```
     ///
+    /// A transfer function converts as [`tf2ss`] does, so a numerator shorter than the
+    /// denominator delays the output.
+    ///
+    /// [`tf2ss`]: super::state_space::StateSpaceConversions::tf2ss
+    ///
     /// Starting from initial state x0 (or zeros), computes output y
     /// for each input sample u.
     ///

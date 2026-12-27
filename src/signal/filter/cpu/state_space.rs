@@ -14,10 +14,9 @@
 //! Additionally, the matrices are tiny (n×n where n is filter order, typically 1-20).
 //! GPU transfer overhead would far exceed any potential computation benefit.
 
-use crate::common::host_vec;
+use crate::common::{host_f64, tensor_of};
 use crate::signal::filter::traits::state_space::StateSpaceConversions;
 use crate::signal::filter::types::{StateSpace, TransferFunction};
-use numr::dtype::DType;
 use numr::error::{Error, Result};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
 use numr::tensor::Tensor;
@@ -40,24 +39,13 @@ impl StateSpaceConversions<CpuRuntime> for CpuClient {
 ///
 /// Uses the controllable canonical form (companion matrix form).
 fn tf2ss_impl(tf: &TransferFunction<CpuRuntime>) -> Result<StateSpace<CpuRuntime>> {
-    let b_data: Vec<f64> = host_vec(&tf.b)?;
-    let a_data: Vec<f64> = host_vec(&tf.a)?;
     let device = tf.b.device();
+    let dtype = tf.b.dtype();
+    let tensor = |values: &[f64], shape: &[usize]| tensor_of(values, shape, dtype, device);
 
-    let nb = b_data.len();
-    let na = a_data.len();
-
-    // Normalize by a[0]
-    let a0 = a_data[0];
-    if a0.abs() < 1e-30 {
-        return Err(Error::InvalidArgument {
-            arg: "a",
-            reason: "Leading denominator coefficient cannot be zero".to_string(),
-        });
-    }
-
-    let b_norm: Vec<f64> = b_data.iter().map(|&x| x / a0).collect();
-    let a_norm: Vec<f64> = a_data.iter().map(|&x| x / a0).collect();
+    let (b_norm, a_norm) = normalized(tf)?;
+    let nb = b_norm.len();
+    let na = a_norm.len();
 
     // Determine state dimension
     // n = max(len(a), len(b)) - 1
@@ -67,10 +55,10 @@ fn tf2ss_impl(tf: &TransferFunction<CpuRuntime>) -> Result<StateSpace<CpuRuntime
         // Zero-order system (just a gain)
         // D = b[0] / a[0] = b_norm[0]
         return Ok(StateSpace::new(
-            Tensor::zeros(&[0, 0], DType::F64, device)?,
-            Tensor::zeros(&[0, 1], DType::F64, device)?,
-            Tensor::zeros(&[1, 0], DType::F64, device)?,
-            Tensor::from_slice(&[b_norm[0]], &[1, 1], device)?,
+            Tensor::zeros(&[0, 0], dtype, device)?,
+            Tensor::zeros(&[0, 1], dtype, device)?,
+            Tensor::zeros(&[1, 0], dtype, device)?,
+            tensor(&[b_norm[0]], &[1, 1])?,
         ));
     }
 
@@ -121,11 +109,82 @@ fn tf2ss_impl(tf: &TransferFunction<CpuRuntime>) -> Result<StateSpace<CpuRuntime
     let d_mat = vec![d_val];
 
     Ok(StateSpace::new(
-        Tensor::from_slice(&a_mat, &[n, n], device)?,
-        Tensor::from_slice(&b_mat, &[n, 1], device)?,
-        Tensor::from_slice(&c_mat, &[1, n], device)?,
-        Tensor::from_slice(&d_mat, &[1, 1], device)?,
+        tensor(&a_mat, &[n, n])?,
+        tensor(&b_mat, &[n, 1])?,
+        tensor(&c_mat, &[1, n])?,
+        tensor(&d_mat, &[1, 1])?,
     ))
+}
+
+/// The coefficients `(b, a)` of `tf` over the leading denominator coefficient.
+///
+/// # Errors
+///
+/// An error when either is empty, or when the leading denominator coefficient is zero.
+pub(super) fn normalized(tf: &TransferFunction<CpuRuntime>) -> Result<(Vec<f64>, Vec<f64>)> {
+    let b = host_f64(&tf.b)?;
+    let a = host_f64(&tf.a)?;
+    let invalid = |arg, reason: &str| {
+        Err(Error::InvalidArgument {
+            arg,
+            reason: reason.to_string(),
+        })
+    };
+    if b.is_empty() {
+        return invalid("b", "Numerator cannot be empty");
+    }
+    match a.first() {
+        None => invalid("a", "Denominator cannot be empty"),
+        Some(&0.0) => invalid("a", "Leading denominator coefficient cannot be zero"),
+        Some(&a0) => Ok((
+            b.iter().map(|x| x / a0).collect(),
+            a.iter().map(|x| x / a0).collect(),
+        )),
+    }
+}
+
+/// The matrices of a state-space system on the host, in row-major order.
+pub(super) struct Matrices {
+    pub(super) states: usize,
+    pub(super) inputs: usize,
+    pub(super) outputs: usize,
+    pub(super) a: Vec<f64>,
+    pub(super) b: Vec<f64>,
+    pub(super) c: Vec<f64>,
+    pub(super) d: Vec<f64>,
+}
+
+impl Matrices {
+    /// Reads `ss`. An empty D counts as zeros.
+    ///
+    /// # Errors
+    ///
+    /// An error naming the first matrix whose size does not fit the others.
+    pub(super) fn read(ss: &StateSpace<CpuRuntime>) -> Result<Self> {
+        let (states, inputs, outputs) = (ss.num_states(), ss.num_inputs(), ss.num_outputs());
+        let read = |arg, t: &Tensor<CpuRuntime>, rows: usize, columns: usize| {
+            if t.numel() == rows * columns {
+                return host_f64(t);
+            }
+            Err(Error::InvalidArgument {
+                arg,
+                reason: format!("expected a {rows} x {columns} matrix, got {:?}", t.shape()),
+            })
+        };
+        Ok(Self {
+            states,
+            inputs,
+            outputs,
+            a: read("a", &ss.a, states, states)?,
+            b: read("b", &ss.b, states, inputs)?,
+            c: read("c", &ss.c, outputs, states)?,
+            d: if ss.d.numel() == 0 {
+                vec![0.0; outputs * inputs]
+            } else {
+                read("d", &ss.d, outputs, inputs)?
+            },
+        })
+    }
 }
 
 /// Convert state-space to transfer function.
@@ -133,24 +192,34 @@ fn tf2ss_impl(tf: &TransferFunction<CpuRuntime>) -> Result<StateSpace<CpuRuntime
 /// Computes the characteristic polynomial and numerator polynomial
 /// using the Faddeev-LeVerrier algorithm.
 fn ss2tf_impl(ss: &StateSpace<CpuRuntime>) -> Result<TransferFunction<CpuRuntime>> {
-    let n = ss.num_states();
-    let device = ss.a.device();
+    let Matrices {
+        states: n,
+        inputs,
+        outputs,
+        a: a_data,
+        b: b_data,
+        c: c_data,
+        d: d_data,
+    } = Matrices::read(ss)?;
+    if inputs != 1 || outputs != 1 {
+        return Err(Error::InvalidArgument {
+            arg: "ss",
+            reason: format!(
+                "a transfer function has one input and one output, got {inputs} and {outputs}"
+            ),
+        });
+    }
+    let d_val = d_data[0];
+    let coefficients =
+        |values: &[f64]| tensor_of(values, &[values.len()], ss.a.dtype(), ss.a.device());
 
     if n == 0 {
         // Zero-order system: H(z) = D
-        let d_data: Vec<f64> = host_vec(&ss.d)?;
-        let d_val = if d_data.is_empty() { 0.0 } else { d_data[0] };
-
         return Ok(TransferFunction::new(
-            Tensor::from_slice(&[d_val], &[1], device)?,
-            Tensor::from_slice(&[1.0], &[1], device)?,
+            coefficients(&[d_val])?,
+            coefficients(&[1.0])?,
         ));
     }
-
-    let a_data: Vec<f64> = host_vec(&ss.a)?;
-    let b_data: Vec<f64> = host_vec(&ss.b)?;
-    let c_data: Vec<f64> = host_vec(&ss.c)?;
-    let d_data: Vec<f64> = host_vec(&ss.d)?;
 
     // Compute characteristic polynomial det(sI - A) using Faddeev-LeVerrier algorithm
     // This gives the denominator coefficients
@@ -162,8 +231,6 @@ fn ss2tf_impl(ss: &StateSpace<CpuRuntime>) -> Result<TransferFunction<CpuRuntime
 
     // C * adj(sI - A) * B gives polynomial in s of degree n-1
     // Add D * det(sI - A)
-    let d_val = if d_data.is_empty() { 0.0 } else { d_data[0] };
-
     let mut numer = vec![0.0; n + 1];
 
     // adj(sI - A) = M_{n-1}*s^{n-1} + M_{n-2}*s^{n-2} + ... + M_0
@@ -198,8 +265,8 @@ fn ss2tf_impl(ss: &StateSpace<CpuRuntime>) -> Result<TransferFunction<CpuRuntime
     }
 
     Ok(TransferFunction::new(
-        Tensor::from_slice(&numer, &[n + 1], device)?,
-        Tensor::from_slice(&denom, &[n + 1], device)?,
+        coefficients(&numer)?,
+        coefficients(&denom)?,
     ))
 }
 

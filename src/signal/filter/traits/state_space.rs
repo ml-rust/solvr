@@ -34,6 +34,9 @@ pub trait StateSpaceConversions<R: Runtime<DType = DType>> {
     /// where b̃ᵢ = bᵢ (zero-padded if necessary)
     /// ```
     ///
+    /// A numerator shorter than the denominator counts in powers of z, as in SciPy:
+    /// `b = [1]`, `a = [1, -0.5]` is `1 / (z - 0.5)`. Append zeros to `b` for powers of z^-1.
+    ///
     /// # Arguments
     ///
     /// * `tf` - Transfer function to convert
@@ -55,7 +58,7 @@ pub trait StateSpaceConversions<R: Runtime<DType = DType>> {
     ///
     /// # Arguments
     ///
-    /// * `ss` - State-space system to convert
+    /// * `ss` - State-space system to convert, with one input and one output
     ///
     /// # Returns
     ///

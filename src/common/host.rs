@@ -67,6 +67,21 @@ pub(crate) fn tensor_of<R: Runtime<DType = DType>>(
     }
 }
 
+/// `t` in the real `dtype`, or a cheap clone when it has it already.
+///
+/// # Errors
+///
+/// The errors of [`host_f64`] and [`tensor_of`].
+pub(crate) fn in_dtype<R: Runtime<DType = DType>>(
+    t: &Tensor<R>,
+    dtype: DType,
+) -> Result<Tensor<R>> {
+    if t.dtype() == dtype {
+        return Ok(t.clone());
+    }
+    tensor_of(&host_f64(t)?, t.shape(), dtype, t.device())
+}
+
 /// The length of a non-empty 1-D tensor.
 ///
 /// # Errors

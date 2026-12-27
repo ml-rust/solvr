@@ -5,7 +5,8 @@
 //! with tiny data sizes (n_sections typically 1-10, each 6 floats) where GPU
 //! transfer overhead far exceeds the computation time.
 
-use crate::common::host_vec;
+use crate::DType;
+use crate::common::{host_f64, in_dtype, tensor_of};
 use crate::signal::filter::impl_generic::{tf2zpk_impl, zpk2tf_impl};
 use crate::signal::filter::traits::conversions::{FilterConversions, SosPairing};
 use crate::signal::filter::types::{SosFilter, TransferFunction, ZpkFilter};
@@ -21,11 +22,12 @@ type ComplexPair = (Complex, Complex);
 
 impl FilterConversions<CpuRuntime> for CpuClient {
     fn tf2zpk(&self, tf: &TransferFunction<CpuRuntime>) -> Result<ZpkFilter<CpuRuntime>> {
-        tf2zpk_impl(self, tf)
+        zpk_in(&tf2zpk_impl(self, &tf_in(tf, DType::F64)?)?, tf.b.dtype())
     }
 
     fn zpk2tf(&self, zpk: &ZpkFilter<CpuRuntime>) -> Result<TransferFunction<CpuRuntime>> {
-        zpk2tf_impl(self, zpk)
+        let wide = zpk_in(zpk, DType::F64)?;
+        tf_in(&zpk2tf_impl(self, &wide)?, zpk.poles_real.dtype())
     }
 
     fn tf2sos(
@@ -33,8 +35,9 @@ impl FilterConversions<CpuRuntime> for CpuClient {
         tf: &TransferFunction<CpuRuntime>,
         pairing: Option<SosPairing>,
     ) -> Result<SosFilter<CpuRuntime>> {
-        let zpk = tf2zpk_impl(self, tf)?;
-        self.zpk2sos(&zpk, pairing)
+        let zpk = tf2zpk_impl(self, &tf_in(tf, DType::F64)?)?;
+        let sos = self.zpk2sos(&zpk, pairing)?;
+        Ok(SosFilter::new(in_dtype(&sos.sections, tf.b.dtype())?))
     }
 
     fn sos2tf(&self, sos: &SosFilter<CpuRuntime>) -> Result<TransferFunction<CpuRuntime>> {
@@ -54,6 +57,24 @@ impl FilterConversions<CpuRuntime> for CpuClient {
     }
 }
 
+/// `tf` in `dtype`. The conversions work in 64 bits, whatever they take and return.
+fn tf_in(tf: &TransferFunction<CpuRuntime>, dtype: DType) -> Result<TransferFunction<CpuRuntime>> {
+    Ok(TransferFunction::new(
+        in_dtype(&tf.b, dtype)?,
+        in_dtype(&tf.a, dtype)?,
+    ))
+}
+
+fn zpk_in(zpk: &ZpkFilter<CpuRuntime>, dtype: DType) -> Result<ZpkFilter<CpuRuntime>> {
+    Ok(ZpkFilter::new(
+        in_dtype(&zpk.zeros_real, dtype)?,
+        in_dtype(&zpk.zeros_imag, dtype)?,
+        in_dtype(&zpk.poles_real, dtype)?,
+        in_dtype(&zpk.poles_imag, dtype)?,
+        zpk.gain,
+    ))
+}
+
 // ============================================================================
 // CPU-only SOS conversion implementations
 // ============================================================================
@@ -70,16 +91,17 @@ fn sos2tf_cpu(
 
     let n_sections = sos.num_sections();
     let device = sos.sections.device();
+    let dtype = sos.sections.dtype();
 
     if n_sections == 0 {
         return Ok(TransferFunction::new(
-            Tensor::from_slice(&[1.0], &[1], device)?,
-            Tensor::from_slice(&[1.0], &[1], device)?,
+            tensor_of(&[1.0], &[1], dtype, device)?,
+            tensor_of(&[1.0], &[1], dtype, device)?,
         ));
     }
 
     // Get all section data at once (API boundary)
-    let sections_data: Vec<f64> = host_vec(&sos.sections)?;
+    let sections_data: Vec<f64> = host_f64(&sos.sections)?;
 
     // Start with first section [b0, b1, b2, a0, a1, a2]
     let mut b = Tensor::from_slice(&sections_data[0..3], &[3], device)?;
@@ -103,7 +125,7 @@ fn sos2tf_cpu(
         a = a_new_asc.flip(0)?.contiguous()?;
     }
 
-    Ok(TransferFunction::new(b, a))
+    tf_in(&TransferFunction::new(b, a), dtype)
 }
 
 /// Convert zeros, poles, gain to second-order sections (CPU-only).
@@ -115,17 +137,18 @@ fn zpk2sos_cpu(
     pairing: Option<SosPairing>,
 ) -> Result<SosFilter<CpuRuntime>> {
     let device = zpk.zeros_real.device();
+    let dtype = zpk.poles_real.dtype();
 
     let n = zpk.num_poles().max(zpk.num_zeros());
     if n == 0 {
         // Just a gain
-        let sections = Tensor::from_slice(&[zpk.gain, 0.0, 0.0, 1.0, 0.0, 0.0], &[1, 6], device)?;
+        let sections = tensor_of(&[zpk.gain, 0.0, 0.0, 1.0, 0.0, 0.0], &[1, 6], dtype, device)?;
         return Ok(SosFilter::new(sections));
     }
 
     // Get poles and zeros as vectors (API boundary - small data)
-    let mut zeros = Roots::split(&host_vec(&zpk.zeros_real)?, &host_vec(&zpk.zeros_imag)?)?;
-    let mut poles = Roots::split(&host_vec(&zpk.poles_real)?, &host_vec(&zpk.poles_imag)?)?;
+    let mut zeros = Roots::split(&host_f64(&zpk.zeros_real)?, &host_f64(&zpk.zeros_imag)?)?;
+    let mut poles = Roots::split(&host_f64(&zpk.poles_real)?, &host_f64(&zpk.poles_imag)?)?;
     zeros.pad_with_origin(n);
     poles.pad_with_origin(n);
 
@@ -168,7 +191,7 @@ fn zpk2sos_cpu(
         sections_data.extend_from_slice(&[b0 * scale, b1 * scale, b2 * scale, a0, a1, a2]);
     }
 
-    let sections = Tensor::from_slice(&sections_data, &[pairs.len(), 6], device)?;
+    let sections = tensor_of(&sections_data, &[pairs.len(), 6], dtype, device)?;
     Ok(SosFilter::new(sections))
 }
 
@@ -191,7 +214,7 @@ fn sos2zpk_cpu(sos: &SosFilter<CpuRuntime>) -> Result<ZpkFilter<CpuRuntime>> {
     }
 
     // Get all section data at once (API boundary)
-    let sections_data: Vec<f64> = host_vec(&sos.sections)?;
+    let sections_data: Vec<f64> = host_f64(&sos.sections)?;
 
     let mut zeros = Vec::new();
     let mut poles = Vec::new();
@@ -223,7 +246,7 @@ fn sos2zpk_cpu(sos: &SosFilter<CpuRuntime>) -> Result<ZpkFilter<CpuRuntime>> {
 
     let part = |roots: &[Complex], pick: fn(&Complex) -> f64| {
         let values: Vec<f64> = roots.iter().map(pick).collect();
-        Tensor::from_slice(&values, &[values.len()], device)
+        tensor_of(&values, &[values.len()], dtype, device)
     };
     Ok(ZpkFilter::new(
         part(&zeros, |z| z.0)?,
