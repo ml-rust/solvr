@@ -59,6 +59,7 @@ where
     let welch = client.welch(&x, default())?;
     let cross = client.csd(&x, &y, two_sided())?;
     let frames = client.stft(&x, 64, None, None, true, false)?;
+    let batch = client.stft(&x.reshape(&[2, 300])?, 64, Some(24), None, true, true)?;
     let kernel = y.narrow(0, 0, 9)?.contiguous()?;
     let analytic = client.hilbert(&x)?;
     let results = [
@@ -83,6 +84,10 @@ where
         (
             "inverse",
             client.istft(&frames, None, None, true, None, false)?,
+        ),
+        (
+            "inverse of a batch",
+            client.istft(&batch, Some(24), None, true, Some(320), true)?,
         ),
         ("convolution", client.convolve(&x, &kernel, ConvMode::Same)?),
         (

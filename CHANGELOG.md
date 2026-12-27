@@ -53,6 +53,8 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 - Lomb-Scargle periodograms no longer return NaN at frequency zero.
 - Coherence no longer falls to zero for very quiet signals.
 - Short-time Fourier transforms and spectrograms now work on WebGPU, where they returned an error.
+- Short-time Fourier transforms now keep every batch dimension and accept a batch of one signal.
+- The inverse short-time Fourier transform now returns the length asked for, and its time no longer grows with the square of the signal length.
 - `dlsim` and `dlsim_ss` use every input and output of a system. They used the first of each and ignored the rest.
 - `ss2tf` returns an error for a system with several inputs or outputs, where it converted only the first pair.
 - State-space functions return an error for matrices that do not fit together. They could panic.

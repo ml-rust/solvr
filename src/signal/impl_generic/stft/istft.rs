@@ -3,9 +3,9 @@
 //! This implementation keeps all data on device using tensor operations.
 //! No GPU->CPU->GPU roundtrips in the algorithm loop.
 
-#![allow(clippy::too_many_arguments)]
-
 use crate::signal::validate_stft_params;
+
+use super::{frames_apart, frames_per_chunk};
 use crate::window::WindowFunctions;
 use numr::algorithm::fft::{FftAlgorithms, FftNormalization};
 use numr::dtype::DType;
@@ -16,7 +16,7 @@ use numr::tensor::Tensor;
 
 /// Generic implementation of ISTFT.
 ///
-/// All computation stays on device - no to_vec() calls in the algorithm loop.
+/// All computation stays on the device.
 pub fn istft_impl<R, C>(
     client: &C,
     stft_matrix: &Tensor<R>,
@@ -54,7 +54,7 @@ where
 
     let n_frames = stft_contig.shape()[ndim - 2];
     let freq_bins = stft_contig.shape()[ndim - 1];
-    let n_fft = (freq_bins - 1) * 2;
+    let n_fft = freq_bins.saturating_sub(1) * 2;
 
     let hop = hop_length.unwrap_or(n_fft / 4);
     validate_stft_params(n_fft, hop, "istft")?;
@@ -74,229 +74,88 @@ where
         &default_window
     };
 
-    let batch_size: usize = if ndim > 2 {
-        stft_contig.shape()[..ndim - 2].iter().product()
-    } else {
-        1
-    };
-
-    // Calculate output length
-    let full_len = n_fft + (n_frames - 1) * hop;
-    let pad_left = if center { n_fft / 2 } else { 0 };
-    let output_len = if center {
-        full_len - n_fft // Remove padding
-    } else {
-        full_len
-    };
-    let final_len = length.unwrap_or(output_len);
+    if n_frames == 0 {
+        return Err(Error::InvalidArgument {
+            arg: "stft_matrix",
+            reason: "istft requires at least one frame".to_string(),
+        });
+    }
 
     let norm = if normalized {
         FftNormalization::Ortho
     } else {
         FftNormalization::Backward
     };
+    let batch = &stft_contig.shape()[..ndim - 2];
+    let rows: usize = batch.iter().product();
+    let spectra = stft_contig.reshape(&[rows, n_frames, freq_bins])?;
 
-    // Compute window squared for normalization (stays on device)
-    let window_sq = client.mul(win, win)?;
+    let full_len = n_fft + (n_frames - 1) * hop;
+    let pad_left = if center { n_fft / 2 } else { 0 };
+    let final_len = length.unwrap_or(full_len - 2 * pad_left);
 
-    // Process based on batch size
-    if batch_size == 1 {
-        // Single signal case - simpler code path
-        istft_single(
-            client,
-            &stft_contig,
-            win,
-            &window_sq,
-            real_dtype,
-            n_fft,
-            hop,
-            n_frames,
-            freq_bins,
-            full_len,
-            pad_left,
-            final_len,
-            norm,
-        )
-    } else {
-        // Batched case
-        istft_batched(
-            client,
-            &stft_contig,
-            win,
-            &window_sq,
-            real_dtype,
-            n_fft,
-            hop,
-            n_frames,
-            batch_size,
-            freq_bins,
-            full_len,
-            pad_left,
-            final_len,
-            norm,
-        )
+    // The frames are transformed together, in chunks that bound the memory in use.
+    let chunk = frames_per_chunk(rows, n_fft);
+    let mut frames: Vec<Tensor<R>> = Vec::with_capacity(n_frames.div_ceil(chunk));
+    for first in (0..n_frames).step_by(chunk) {
+        let spectra = spectra
+            .narrow(1, first, chunk.min(n_frames - first))?
+            .contiguous()?;
+        frames.push(client.mul(&client.irfft(&spectra, Some(n_fft), norm)?, win)?);
     }
+    let frames: Vec<&Tensor<R>> = frames.iter().collect();
+    let output = overlap_add(client, &client.cat(&frames, 1)?, hop)?;
+
+    // Every sample is divided by the sum of the squared windows over it.
+    let window_sq = client.mul(win, win)?.reshape(&[1, 1, n_fft])?;
+    let window_sq = window_sq
+        .broadcast_to(&[1, n_frames, n_fft])?
+        .contiguous()?;
+    let window_sum = overlap_add(client, &window_sq, hop)?;
+    let eps = Tensor::<R>::full_scalar(&[1, full_len], real_dtype, 1e-8, client.device())?;
+    let output = client.div(&output, &client.maximum(&window_sum, &eps)?)?;
+
+    // Leave out the padding, and end at the length asked for.
+    let available = final_len.min(full_len - pad_left);
+    let mut output = output.narrow(1, pad_left, available)?.contiguous()?;
+    if available < final_len {
+        output = client.pad(&output, &[0, final_len - available], 0.0)?;
+    }
+    output.reshape(&[batch, &[final_len]].concat())
 }
 
-/// ISTFT for a single signal (no batch dimension).
+/// Adds up frames that start `hop` samples apart: `[rows, count, n_fft]` becomes
+/// `[rows, n_fft + (count - 1) * hop]`.
 ///
-/// All operations stay on device.
-fn istft_single<R, C>(
-    client: &C,
-    stft_matrix: &Tensor<R>,
-    window: &Tensor<R>,
-    window_sq: &Tensor<R>,
-    real_dtype: DType,
-    n_fft: usize,
-    hop: usize,
-    n_frames: usize,
-    freq_bins: usize,
-    full_len: usize,
-    pad_left: usize,
-    final_len: usize,
-    norm: FftNormalization,
-) -> Result<Tensor<R>>
+/// Frames that do not overlap are laid next to each other by one reshape, so
+/// there are at most `n_fft / hop` additions, rounded up, whatever the number of
+/// frames.
+fn overlap_add<R, C>(client: &C, frames: &Tensor<R>, hop: usize) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    C: FftAlgorithms<R> + TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
+    C: TensorOps<R>,
 {
-    let device = client.device();
+    let [rows, count, n_fft] = [0, 1, 2].map(|dim| frames.shape()[dim]);
+    let apart = frames_apart(count, n_fft, hop);
+    let per_group = count.div_ceil(apart);
+    // Each frame with the zeros up to the next of its group.
+    let width = (apart * hop).max(n_fft);
+    let missing = per_group * apart - count;
+    let frames = client.pad(frames, &[0, width - n_fft, 0, missing], 0.0)?;
+    let frames = frames.reshape(&[rows, per_group, apart, width])?;
 
-    // Initialize output and window sum tensors (on device)
-    let mut output = Tensor::<R>::zeros(&[full_len], real_dtype, device)?;
-    let mut window_sum = Tensor::<R>::zeros(&[full_len], real_dtype, device)?;
-
-    // Process each frame - all operations stay on device
-    for f in 0..n_frames {
-        // Extract frame spectrum using narrow (stays on device)
-        // stft_matrix shape: [n_frames, freq_bins]
-        // narrow returns a view; make contiguous before reshape
-        let spectrum = stft_matrix
-            .narrow(0, f, 1)?
+    let mut sum: Option<Tensor<R>> = None;
+    for group in 0..apart {
+        let run = frames
+            .narrow(2, group, 1)?
             .contiguous()?
-            .reshape(&[freq_bins])?;
-
-        // IRFFT to get time-domain frame (stays on device)
-        let frame = client.irfft(&spectrum, Some(n_fft), norm)?;
-
-        // Apply window (stays on device)
-        let windowed_frame = client.mul(&frame, window)?;
-
-        // Pad frame to full length at the correct position
-        let frame_start = f * hop;
-        let right_pad = full_len.saturating_sub(frame_start + n_fft);
-
-        // Pad: [frame_start zeros] [frame] [right_pad zeros]
-        let padded_frame = client.pad(&windowed_frame, &[frame_start, right_pad], 0.0)?;
-
-        // Accumulate into output (stays on device)
-        output = client.add(&output, &padded_frame)?;
-
-        // Same for window normalization
-        let padded_window_sq = client.pad(window_sq, &[frame_start, right_pad], 0.0)?;
-        window_sum = client.add(&window_sum, &padded_window_sq)?;
+            .reshape(&[rows, per_group * width])?;
+        let run = client.pad(&run, &[group * hop, (apart - 1 - group) * hop], 0.0)?;
+        sum = Some(match sum {
+            Some(sum) => client.add(&sum, &run)?,
+            None => run,
+        });
     }
-
-    // Avoid division by zero: clamp window_sum to minimum value
-    let eps = Tensor::<R>::full_scalar(&[full_len], real_dtype, 1e-8, device)?;
-    let safe_window_sum = client.maximum(&window_sum, &eps)?;
-
-    // Normalize by window sum (stays on device)
-    let normalized_output = client.div(&output, &safe_window_sum)?;
-
-    // Extract the final output region
-    if pad_left == 0 && final_len == full_len {
-        Ok(normalized_output)
-    } else {
-        // Extract [pad_left : pad_left + final_len]
-        let extracted =
-            normalized_output.narrow(0, pad_left, final_len.min(full_len - pad_left))?;
-        Ok(extracted.contiguous()?)
-    }
-}
-
-/// ISTFT for batched signals.
-///
-/// All operations stay on device.
-fn istft_batched<R, C>(
-    client: &C,
-    stft_matrix: &Tensor<R>,
-    window: &Tensor<R>,
-    window_sq: &Tensor<R>,
-    real_dtype: DType,
-    n_fft: usize,
-    hop: usize,
-    n_frames: usize,
-    batch_size: usize,
-    freq_bins: usize,
-    full_len: usize,
-    pad_left: usize,
-    final_len: usize,
-    norm: FftNormalization,
-) -> Result<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: FftAlgorithms<R> + TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
-{
-    let device = client.device();
-
-    // Initialize output and window sum tensors (on device)
-    // Shape: [batch_size, full_len]
-    let mut output = Tensor::<R>::zeros(&[batch_size, full_len], real_dtype, device)?;
-    let mut window_sum = Tensor::<R>::zeros(&[batch_size, full_len], real_dtype, device)?;
-
-    // Reshape stft to [batch_size, n_frames, freq_bins]
-    let stft_batched = stft_matrix.reshape(&[batch_size, n_frames, freq_bins])?;
-
-    // Process each frame - all operations stay on device
-    for f in 0..n_frames {
-        // Extract frame spectrum for all batches: [batch_size, freq_bins]
-        // narrow returns a view; make contiguous before reshape
-        let spectrum = stft_batched
-            .narrow(1, f, 1)?
-            .contiguous()?
-            .reshape(&[batch_size, freq_bins])?;
-
-        // IRFFT to get time-domain frames: [batch_size, n_fft]
-        let frames = client.irfft(&spectrum, Some(n_fft), norm)?;
-
-        // Broadcast window to batch: [1, n_fft] -> broadcasts with [batch_size, n_fft]
-        let window_broadcast = window.reshape(&[1, n_fft])?;
-        let window_sq_broadcast = window_sq.reshape(&[1, n_fft])?;
-
-        // Apply window (stays on device)
-        let windowed_frames = client.mul(&frames, &window_broadcast)?;
-
-        // Pad frames to full length at the correct position
-        let frame_start = f * hop;
-        let right_pad = full_len.saturating_sub(frame_start + n_fft);
-
-        // Pad along last dimension: [batch_size, full_len]
-        let padded_frames = client.pad(&windowed_frames, &[frame_start, right_pad], 0.0)?;
-
-        // Accumulate into output (stays on device)
-        output = client.add(&output, &padded_frames)?;
-
-        // Same for window normalization
-        let padded_window_sq = client.pad(&window_sq_broadcast, &[frame_start, right_pad], 0.0)?;
-        // Broadcast padded_window_sq to batch
-        window_sum = client.add(&window_sum, &padded_window_sq)?;
-    }
-
-    // Avoid division by zero: clamp window_sum to minimum value
-    let eps = Tensor::<R>::full_scalar(&[1, full_len], real_dtype, 1e-8, device)?;
-    let safe_window_sum = client.maximum(&window_sum, &eps)?;
-
-    // Normalize by window sum (stays on device)
-    let normalized_output = client.div(&output, &safe_window_sum)?;
-
-    // Extract the final output region
-    if pad_left == 0 && final_len == full_len {
-        Ok(normalized_output)
-    } else {
-        // Extract [pad_left : pad_left + final_len] along last dimension
-        let extracted =
-            normalized_output.narrow(1, pad_left, final_len.min(full_len - pad_left))?;
-        Ok(extracted.contiguous()?)
-    }
+    let sum = sum.ok_or_else(|| Error::Internal("no frames to add".to_string()))?;
+    sum.narrow(1, 0, n_fft + (count - 1) * hop)?.contiguous()
 }

@@ -23,7 +23,7 @@ pub trait StftAlgorithms<R: Runtime<DType = DType>> {
     ///
     /// # Returns
     ///
-    /// Complex tensor of shape [..., n_frames, n_fft/2 + 1]
+    /// Complex tensor of shape `[..., n_frames, n_fft/2 + 1]`
     fn stft(
         &self,
         signal: &Tensor<R>,
@@ -37,6 +37,17 @@ pub trait StftAlgorithms<R: Runtime<DType = DType>> {
     /// Inverse Short-Time Fourier Transform.
     ///
     /// Reconstructs the time-domain signal from STFT output using overlap-add.
+    ///
+    /// # Arguments
+    ///
+    /// * `stft_matrix` - Complex tensor of shape `[..., n_frames, n_fft/2 + 1]`
+    /// * `hop_length`, `window`, `center`, `normalized` - As given to [`stft`](Self::stft)
+    /// * `length` - Length of the result, which ends in zeros past the last frame
+    ///   (default: the length the frames span)
+    ///
+    /// # Returns
+    ///
+    /// Real tensor of shape `[..., length]`
     fn istft(
         &self,
         stft_matrix: &Tensor<R>,

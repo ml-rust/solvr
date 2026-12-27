@@ -3,7 +3,6 @@
 //! Short-Time Fourier Transform and inverse for spectral analysis.
 //! All computation stays on device - no GPU->CPU->GPU roundtrips.
 
-#![allow(clippy::too_many_arguments)]
 use crate::DType;
 
 mod istft;
@@ -22,7 +21,7 @@ use numr::tensor::Tensor;
 
 /// Generic implementation of STFT.
 ///
-/// All computation stays on device - no to_vec() calls in the algorithm loop.
+/// All computation stays on the device.
 pub fn stft_impl<R, C>(
     client: &C,
     signal: &Tensor<R>,
@@ -88,172 +87,85 @@ where
         signal_contig.clone()
     };
 
-    let batch_size: usize = if ndim > 1 {
-        signal_contig.shape()[..ndim - 1].iter().product()
-    } else {
-        1
-    };
-
-    let freq_bins = n_fft / 2 + 1;
-
     let norm = if normalized {
         FftNormalization::Ortho
     } else {
         FftNormalization::None
     };
+    let batch = &signal_contig.shape()[..ndim - 1];
+    let rows: usize = batch.iter().product();
+    let padded_signal = padded_signal.reshape(&[rows, padded_signal.shape()[ndim - 1]])?;
 
-    // Process based on batch size
-    if batch_size == 1 {
-        stft_single(
-            client,
-            &padded_signal,
-            win,
-            n_fft,
-            hop,
-            n_frames,
-            freq_bins,
-            norm,
-        )
+    // The frames are transformed together, in chunks that bound the memory in use.
+    let chunk = frames_per_chunk(rows, n_fft);
+    let mut spectra: Vec<Tensor<R>> = Vec::with_capacity(n_frames.div_ceil(chunk));
+    for first in (0..n_frames).step_by(chunk) {
+        let count = chunk.min(n_frames - first);
+        let frames = split_frames(client, &padded_signal, first * hop, count, n_fft, hop)?;
+        spectra.push(client.rfft(&client.mul(&frames, win)?, norm)?);
+    }
+    let spectra: Vec<&Tensor<R>> = spectra.iter().collect();
+    client
+        .cat(&spectra, 1)?
+        .reshape(&[batch, &[n_frames, n_fft / 2 + 1]].concat())
+}
+
+/// How many frames to transform at once, for `rows` signals.
+fn frames_per_chunk(rows: usize, n_fft: usize) -> usize {
+    const SAMPLES: usize = 1 << 20;
+    (SAMPLES / rows.saturating_mul(n_fft).max(1)).max(1)
+}
+
+/// Every how many frames one starts at or after the end of another.
+fn frames_apart(count: usize, n_fft: usize, hop: usize) -> usize {
+    n_fft.div_ceil(hop).min(count)
+}
+
+/// Cuts `count` frames of `n_fft` samples, `hop` apart from `start` on, out of
+/// each row of `signal`: `[rows, samples]` becomes `[rows, count, n_fft]`.
+///
+/// Frames that do not overlap are cut by one reshape, so there are at most
+/// `n_fft / hop` copies, rounded up, whatever the number of frames.
+fn split_frames<R, C>(
+    client: &C,
+    signal: &Tensor<R>,
+    start: usize,
+    count: usize,
+    n_fft: usize,
+    hop: usize,
+) -> Result<Tensor<R>>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R>,
+{
+    let rows = signal.shape()[0];
+    let apart = frames_apart(count, n_fft, hop);
+    let per_group = count.div_ceil(apart);
+    // A group is a run of frames next to each other, each with the samples up to the next.
+    let width = (apart * hop).max(n_fft);
+    let needed = (apart - 1) * hop + per_group * width;
+    let available = needed.min(signal.shape()[1] - start);
+    let signal = signal.narrow(1, start, available)?.contiguous()?;
+    let signal = if available < needed {
+        client.pad(&signal, &[0, needed - available], 0.0)?
     } else {
-        stft_batched(
-            client,
-            &padded_signal,
-            win,
-            n_fft,
-            hop,
-            n_frames,
-            batch_size,
-            freq_bins,
-            norm,
-        )
-    }
-}
-
-/// STFT for a single signal (no batch dimension).
-///
-/// All operations stay on device.
-fn stft_single<R, C>(
-    client: &C,
-    signal: &Tensor<R>,
-    window: &Tensor<R>,
-    n_fft: usize,
-    hop: usize,
-    n_frames: usize,
-    freq_bins: usize,
-    norm: FftNormalization,
-) -> Result<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: FftAlgorithms<R> + TensorOps<R> + RuntimeClient<R>,
-{
-    let signal_len = signal.shape()[0];
-
-    // Collect all frame spectra
-    let mut frame_spectra: Vec<Tensor<R>> = Vec::with_capacity(n_frames);
-
-    for f in 0..n_frames {
-        let frame_start = f * hop;
-
-        // Extract frame using narrow (stays on device)
-        // Handle case where frame might extend past signal end
-        let available = signal_len.saturating_sub(frame_start);
-        let frame_len = n_fft.min(available);
-
-        let frame = if frame_len == n_fft && frame_start + n_fft <= signal_len {
-            // Normal case: full frame available
-            signal.narrow(0, frame_start, n_fft)?.contiguous()?
-        } else {
-            // Edge case: need to pad with zeros
-            // Extract what we can and pad the rest
-            if frame_len > 0 {
-                let partial = signal.narrow(0, frame_start, frame_len)?.contiguous()?;
-                let pad_amount = n_fft - frame_len;
-                client.pad(&partial, &[0, pad_amount], 0.0)?
-            } else {
-                // No signal left, create zeros
-                Tensor::<R>::zeros(&[n_fft], signal.dtype(), client.device())?
-            }
-        };
-
-        // Apply window (stays on device)
-        let windowed = client.mul(&frame, window)?;
-
-        // RFFT to get spectrum (stays on device)
-        let spectrum = client.rfft(&windowed, norm)?;
-
-        // Reshape to [1, freq_bins] for stacking
-        let spectrum_2d = spectrum.reshape(&[1, freq_bins])?;
-        frame_spectra.push(spectrum_2d);
-    }
-
-    // Stack all frames along dimension 0 to get [n_frames, freq_bins]
-    let refs: Vec<&Tensor<R>> = frame_spectra.iter().collect();
-    client.cat(&refs, 0)
-}
-
-/// STFT for batched signals.
-///
-/// All operations stay on device.
-fn stft_batched<R, C>(
-    client: &C,
-    signal: &Tensor<R>,
-    window: &Tensor<R>,
-    n_fft: usize,
-    hop: usize,
-    n_frames: usize,
-    batch_size: usize,
-    freq_bins: usize,
-    norm: FftNormalization,
-) -> Result<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: FftAlgorithms<R> + TensorOps<R> + RuntimeClient<R>,
-{
-    // Reshape signal to [batch_size, signal_len]
-    let signal_len = signal.numel() / batch_size;
-    let signal_2d = signal.reshape(&[batch_size, signal_len])?;
-
-    // Broadcast window to [1, n_fft] for batch multiplication
-    let window_2d = window.reshape(&[1, n_fft])?;
-
-    // Collect all frame spectra
-    let mut frame_spectra: Vec<Tensor<R>> = Vec::with_capacity(n_frames);
-
-    for f in 0..n_frames {
-        let frame_start = f * hop;
-
-        // Extract frame for all batches: [batch_size, n_fft]
-        let available = signal_len.saturating_sub(frame_start);
-        let frame_len = n_fft.min(available);
-
-        let frames = if frame_len == n_fft && frame_start + n_fft <= signal_len {
-            // Normal case: full frame available
-            signal_2d.narrow(1, frame_start, n_fft)?.contiguous()?
-        } else {
-            // Edge case: need to pad with zeros
-            if frame_len > 0 {
-                let partial = signal_2d.narrow(1, frame_start, frame_len)?.contiguous()?;
-                let pad_amount = n_fft - frame_len;
-                client.pad(&partial, &[0, pad_amount], 0.0)?
-            } else {
-                Tensor::<R>::zeros(&[batch_size, n_fft], signal.dtype(), client.device())?
-            }
-        };
-
-        // Apply window (broadcasts [1, n_fft] to [batch_size, n_fft])
-        let windowed = client.mul(&frames, &window_2d)?;
-
-        // RFFT to get spectrum: [batch_size, freq_bins]
-        let spectrum = client.rfft(&windowed, norm)?;
-
-        // Reshape to [batch_size, 1, freq_bins] for stacking
-        let spectrum_3d = spectrum.reshape(&[batch_size, 1, freq_bins])?;
-        frame_spectra.push(spectrum_3d);
-    }
-
-    // Stack all frames along dimension 1 to get [batch_size, n_frames, freq_bins]
-    let refs: Vec<&Tensor<R>> = frame_spectra.iter().collect();
-    client.cat(&refs, 1)
+        signal
+    };
+    let groups: Vec<Tensor<R>> = (0..apart)
+        .map(|group| {
+            signal
+                .narrow(1, group * hop, per_group * width)?
+                .contiguous()?
+                .reshape(&[rows, per_group, 1, width])?
+                .narrow(3, 0, n_fft)
+        })
+        .collect::<Result<_>>()?;
+    let groups: Vec<&Tensor<R>> = groups.iter().collect();
+    client
+        .cat(&groups, 2)?
+        .reshape(&[rows, per_group * apart, n_fft])?
+        .narrow(1, 0, count)?
+        .contiguous()
 }
 
 /// Generic implementation of spectrogram.
