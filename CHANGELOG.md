@@ -9,62 +9,64 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 ---
 
-## [Unreleased]
+## [0.9.0] - 2026-12-27
 
 ### Breaking
 
-- `firwin` and `firwin2` cutoffs now run from 0 to 1 at half the sample rate as in SciPy, so double any cutoff given as a fraction of the sample rate.
-- `firwin2` now returns 64-bit coefficients.
-- `orthogonal_procrustes` now returns the matrix that maps its first argument to its second, so drop any transpose applied to work around the old result.
-- Highpass and bandstop FIR designs now require an odd number of taps.
-- Elliptic designs now require more stopband attenuation than passband ripple, and Bessel designs stop at order 25.
-- `lfilter` and `sosfilt` now reject signals that are not one-dimensional instead of filtering their rows as one signal.
-- Combining batches of rotations of different sizes now returns an error.
-- Discrete wavelet transforms now return an error for orders without coefficients instead of using another wavelet, and give coefficients of the length PyWavelets gives.
+- Requires numr 2.1.
+- Finite impulse response design cutoffs now run from 0 to 1 at half the sample rate to match SciPy, so double any cutoff given as a fraction of the sample rate.
+- Frequency-sampled finite impulse response design now returns 64-bit coefficients.
+- Orthogonal Procrustes alignment now returns the matrix mapping the first argument to the second, so drop any transpose applied to work around the previous result.
+- Highpass and bandstop finite impulse response designs now require an odd number of taps.
+- Elliptic filter designs now require more stopband attenuation than passband ripple, and Bessel designs stop at order 25.
+- Direct and second-order section filters now reject signals that are not one-dimensional instead of filtering rows as a single signal.
+- Combining rotation batches of different sizes now returns an error.
+- Discrete wavelet transforms now return an error for orders without coefficients instead of substituting another wavelet, and produce coefficient lengths matching PyWavelets.
 
 ### Added
 
-- `ExtensionMode` and `Dwt2dResult` are now exported.
-- `Wavelet::evaluate_complex` returns both parts of a continuous wavelet.
-- One vector can now be turned by a batch of rotations.
+- Wavelet extension modes and two-dimensional wavelet transform results are now exported.
+- Continuous wavelets can now evaluate both real and imaginary parts.
+- A single vector can now be rotated by a batch of rotations.
 - Filters, wavelets, spectra, the Hilbert transform, median and Wiener filters, and peak finding now accept 32-bit signals and return 32-bit results.
-- Welch, periodogram, cross spectrum, coherence, the Hilbert transform and resampling now run on CUDA and WebGPU.
-- Filter conversions, state-space systems, impulse and step responses, `freqs` and `minimum_phase` accept 32-bit coefficients on the CPU and return 32-bit results.
+- Welch, periodogram, cross-spectrum, coherence, Hilbert transform, and resampling operations now run on CUDA and WebGPU.
+- Filter conversions, state-space systems, impulse and step responses, analog frequency response, and minimum-phase conversion now accept 32-bit coefficients on the CPU and return 32-bit results.
 
 ### Changed
 
-- Zero-phase filters now start settled on the first sample, which removes the transients at both ends of the signal.
-- Resampling now accepts any length and ratio exactly instead of only suiting lengths that are powers of two.
-- Peak finding now finds flat-topped peaks at their middle and honors the minimum width.
-- Rotation vectors now take the short way round, with a length of at most pi.
-- Rotations now keep the data type of their input, so 32-bit rotations turn 32-bit vectors.
-- Mesh simplification now keeps the outline of open meshes, never turns a face over, and is much faster on large meshes.
-- Polygon triangulation now handles holes joined by a cut and returns an error for polygons that cross themselves.
+- Zero-phase filters now start settled on the first sample, eliminating transients at both ends of the signal.
+- Resampling now accepts any length and ratio exactly rather than only suiting power-of-two lengths.
+- Peak finding now places flat-topped peaks at their midpoint and honors the minimum width.
+- Rotation vectors now follow the shorter turn, with magnitude at most pi.
+- Rotations now preserve their input data type, so 32-bit rotations rotate 32-bit vectors.
+- Mesh simplification now preserves open mesh outlines, prevents face flips, and runs much faster on large meshes.
+- Polygon triangulation now handles holes connected by cuts and returns an error for self-intersecting polygons.
 
 ### Fixed
 
-- Butterworth, Chebyshev, elliptic, and Bessel filters now have the gain, ripple, and attenuation asked for.
-- Conversions between transfer function, zero-pole, second-order section, and state-space forms now describe the same filter.
-- `minimum_phase` now returns a minimum-phase filter instead of the first half of its input.
-- Decimation no longer lets aliases through and no longer dulls the band it keeps.
-- Inverse wavelet transforms now return the original signal in one and two dimensions, and Morlet transforms now have an imaginary part.
-- Spectrum scaling of periodograms and Welch estimates now returns the squared amplitude, and spectral windows are now periodic.
-- Two-sided periodograms, Welch estimates and cross spectra now return every frequency in the order of `fftfreq` instead of only the positive half.
+- Butterworth, Chebyshev, elliptic, and Bessel filters now deliver the requested gain, ripple, and attenuation.
+- Conversions between transfer function, zero-pole, second-order section, and state-space forms now represent the same filter.
+- Minimum-phase conversion now returns a minimum-phase filter instead of the first half of its input.
+- Decimation now suppresses aliasing and preserves the kept frequency band.
+- Inverse wavelet transforms now reconstruct the original signal in one and two dimensions, and Morlet wavelets now include an imaginary part.
+- Periodogram and Welch spectrum scaling now return squared amplitude, and spectral windows are now periodic.
+- Two-sided periodograms, Welch estimates, and cross spectra now return every frequency in standard FFT order instead of only the positive half.
 - Lomb-Scargle periodograms no longer return NaN at frequency zero.
-- Coherence no longer falls to zero for very quiet signals.
-- Short-time Fourier transforms and spectrograms now work on WebGPU, where they returned an error.
-- Short-time Fourier transforms now keep every batch dimension and accept a batch of one signal.
-- The inverse short-time Fourier transform now returns the length asked for, and its time no longer grows with the square of the signal length.
-- `dlsim` and `dlsim_ss` use every input and output of a system. They used the first of each and ignored the rest.
-- `ss2tf` returns an error for a system with several inputs or outputs, where it converted only the first pair.
-- State-space functions return an error for matrices that do not fit together. They could panic.
-- Procrustes scaling is now optimal when a reflection is ruled out.
-- Interpolating between close rotations now returns a rotation.
-- Spherical Voronoi regions and areas are now correct when the points leave part of the sphere empty or share corners.
-- Point cloud registration now converges on clouds far from the origin, such as those in map coordinates.
-- Mesh smoothing now needs memory for the edges of a mesh instead of the square of its vertices, and accepts 32-bit vertices.
-- Mesh smoothing now leaves a vertex that belongs to no triangle in place instead of moving it towards the origin.
-- Ground classification with the cloth filter no longer stops before the cloth falls when the time step is small.
+- Coherence no longer drops to zero for very quiet signals.
+- Short-time Fourier transforms and spectrograms now work on WebGPU instead of returning an error.
+- Short-time Fourier transforms now preserve every batch dimension and accept a batch of one signal.
+- Inverse short-time Fourier transforms now return the requested length in linear time instead of growing quadratically with signal length.
+- The Hilbert transform now preserves the DC value for length-one signals instead of doubling it.
+- Discrete-time linear system simulations now use every input and output instead of ignoring all but the first.
+- State-space to transfer function conversion now returns an error for multi-input or multi-output systems instead of converting only the first pair.
+- State-space functions now return an error for mismatched matrix shapes instead of panicking.
+- Procrustes scaling is now optimal when reflections are disallowed.
+- Spherical interpolation between closely spaced rotations now returns a valid rotation.
+- Spherical Voronoi regions and areas are now accurate when points leave part of the sphere empty or share corners.
+- Point cloud registration now converges on clouds far from the origin, such as map coordinates.
+- Mesh smoothing now uses memory proportional to edges instead of squared vertices and accepts 32-bit vertices.
+- Mesh smoothing now leaves isolated vertices in place instead of pulling them toward the origin.
+- Cloth simulation ground classification no longer stops before the cloth falls at small time steps.
 
 ## [0.8.0] - 2026-12-27
 
