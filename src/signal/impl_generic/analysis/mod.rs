@@ -9,7 +9,7 @@ mod hilbert;
 mod resample;
 
 pub use helpers::{
-    apply_butter_lowpass, apply_fir_lowpass, compute_prominences, compute_savgol_coeffs,
+    apply_fir_lowpass, compute_prominences, compute_savgol_coeffs, compute_widths,
     filter_by_distance,
 };
 pub use hilbert::hilbert_impl;

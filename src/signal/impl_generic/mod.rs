@@ -34,7 +34,7 @@ pub use kernels::{edge_kernel_1d, gaussian_kernel_1d, laplace_kernel_1d, uniform
 pub use analysis::{hilbert_impl, resample_impl};
 // CPU helper functions used by cpu/ implementations:
 pub use analysis::{
-    apply_butter_lowpass, apply_fir_lowpass, compute_prominences, compute_savgol_coeffs,
+    apply_fir_lowpass, compute_prominences, compute_savgol_coeffs, compute_widths,
     filter_by_distance,
 };
 // N-D filter algorithms:

@@ -35,7 +35,11 @@ pub trait SignalAnalysisAlgorithms<R: Runtime<DType = DType>> {
     /// [`HilbertResult`] containing real and imaginary parts of analytic signal.
     fn hilbert(&self, x: &Tensor<R>) -> Result<HilbertResult<R>>;
 
-    /// Resample a signal using polyphase filtering.
+    /// Resample a signal through its spectrum, taking it as periodic.
+    ///
+    /// Samples `den / num` of the old spacing apart, band-limited to the lower of
+    /// the two Nyquist frequencies. A signal whose length `den` does not divide
+    /// is first led back to its first sample over the missing ones.
     ///
     /// # Arguments
     ///
@@ -45,7 +49,7 @@ pub trait SignalAnalysisAlgorithms<R: Runtime<DType = DType>> {
     ///
     /// # Returns
     ///
-    /// Resampled signal with length approximately `len(x) * num / den`.
+    /// Resampled signal with length `ceil(len(x) * num / den)`.
     fn resample(&self, x: &Tensor<R>, num: usize, den: usize) -> Result<Tensor<R>>;
 
     /// Downsample after applying an anti-aliasing filter.
@@ -66,7 +70,7 @@ pub trait SignalAnalysisAlgorithms<R: Runtime<DType = DType>> {
     /// Decimated signal with length `ceil(len(x) / q)`.
     fn decimate(&self, x: &Tensor<R>, q: usize, params: DecimateParams) -> Result<Tensor<R>>;
 
-    /// Find peaks in a signal.
+    /// Find peaks in a signal. A flat top counts as one peak at its middle.
     ///
     /// # Arguments
     ///
@@ -190,7 +194,8 @@ impl<R: Runtime<DType = DType>> HilbertResult<R> {
 /// Parameters for decimation.
 #[derive(Debug, Clone)]
 pub struct DecimateParams {
-    /// Order of the lowpass filter (default: 8).
+    /// Order of the lowpass filter (default: 8). The FIR filter has `2 * n * q + 1`
+    /// taps.
     pub n: usize,
     /// Filter implementation type (IIR or FIR).
     pub ftype: DecimateFilterImpl,
@@ -232,7 +237,7 @@ pub struct PeakParams {
     pub distance: Option<usize>,
     /// Minimum prominence.
     pub prominence: Option<f64>,
-    /// Minimum peak width.
+    /// Minimum peak width in samples, measured half way down the prominence.
     pub width: Option<f64>,
 }
 

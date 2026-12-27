@@ -4,7 +4,7 @@
 //! - Peak filtering by distance (requires sorted access patterns)
 //! - Peak prominence calculation (requires sequential search)
 //! - Savitzky-Golay coefficient computation (small matrix operations)
-//! - Simple lowpass filters for decimation (decimation is inherently sequential)
+//! - A simple lowpass filter for decimation (decimation is inherently sequential)
 
 // Allow indexed loops for matrix algorithms - clearer than nested iterators
 #![allow(clippy::needless_range_loop)]
@@ -78,6 +78,38 @@ pub fn compute_prominences(peaks: &[usize], data: &[f64]) -> Vec<f64> {
     }
 
     prominences
+}
+
+/// The width of each peak half way down its prominence, in samples.
+///
+/// The crossings on both sides are interpolated between samples.
+pub fn compute_widths(peaks: &[usize], prominences: &[f64], data: &[f64]) -> Vec<f64> {
+    peaks
+        .iter()
+        .zip(prominences)
+        .map(|(&peak, &prominence)| {
+            let level = data[peak] - prominence / 2.0;
+            // How far from the peak the first sample at or below the level is,
+            // less the part of the last step that lies below it.
+            let reach = |side: &mut dyn Iterator<Item = &f64>| {
+                let mut previous = data[peak];
+                let mut steps = 0.0;
+                for &v in side {
+                    steps += 1.0;
+                    if v <= level {
+                        return if v < level {
+                            steps - (level - v) / (previous - v)
+                        } else {
+                            steps
+                        };
+                    }
+                    previous = v;
+                }
+                steps
+            };
+            reach(&mut data[..peak].iter().rev()) + reach(&mut data[peak + 1..].iter())
+        })
+        .collect()
 }
 
 /// Compute Savitzky-Golay filter coefficients.
@@ -174,52 +206,14 @@ pub fn compute_savgol_coeffs(window_length: usize, polyorder: usize, deriv: usiz
 }
 
 // ============================================================================
-// Simple lowpass filters for decimation
+// Simple lowpass filter for decimation
 // ============================================================================
-//
-// These simple filter implementations are kept here for decimation because:
-// 1. Decimation is inherently sequential (downsampling step)
-// 2. The filter is just an anti-aliasing prefilter before downsampling
-// 3. Using the full FilterApplicationAlgorithms would be overkill for this use case
 //
 // The proper filter infrastructure (lfilter, filtfilt, sosfilt, etc.) should be
 // used for general-purpose filtering where full control over filter design is needed.
 
-/// Apply Butterworth lowpass filter (simple first-order IIR approximation).
-///
-/// This is a simple anti-aliasing filter for decimation.
-/// For production use, prefer the full filter design infrastructure.
-pub fn apply_butter_lowpass(data: &[f64], cutoff: f64, order: usize, zero_phase: bool) -> Vec<f64> {
-    // Simple first-order IIR approximation for each cascade stage
-    let alpha = 2.0 * PI * cutoff / (2.0 + 2.0 * PI * cutoff);
-
-    let mut filtered = data.to_vec();
-
-    // Apply multiple passes for higher order
-    for _ in 0..order {
-        // Forward pass
-        let mut y_prev = filtered[0];
-        for i in 0..filtered.len() {
-            let y = alpha * filtered[i] + (1.0 - alpha) * y_prev;
-            filtered[i] = y;
-            y_prev = y;
-        }
-
-        if zero_phase {
-            // Backward pass
-            y_prev = filtered[filtered.len() - 1];
-            for i in (0..filtered.len()).rev() {
-                let y = alpha * filtered[i] + (1.0 - alpha) * y_prev;
-                filtered[i] = y;
-                y_prev = y;
-            }
-        }
-    }
-
-    filtered
-}
-
-/// Apply FIR lowpass filter using windowed sinc.
+/// Apply FIR lowpass filter using windowed sinc, with `cutoff` in cycles per
+/// sample. The output is not delayed.
 ///
 /// This is a simple anti-aliasing filter for decimation.
 /// For production use, prefer the full filter design infrastructure.

@@ -3,11 +3,13 @@
 //! Some algorithms (hilbert, resample) are GPU-accelerable and delegate to impl_generic.
 //! Others (decimate, find_peaks, savgol) are CPU-only due to their sequential access patterns.
 
-use crate::common::host_vec;
+use crate::common::{host_vec, len_1d};
+use crate::signal::filter::{FilterOutput, FilterType, IirDesignAlgorithms};
 use crate::signal::impl_generic::{
-    apply_butter_lowpass, apply_fir_lowpass, compute_prominences, compute_savgol_coeffs,
+    apply_fir_lowpass, compute_prominences, compute_savgol_coeffs, compute_widths,
     filter_by_distance, hilbert_impl, resample_impl,
 };
+use crate::signal::traits::FilterApplicationAlgorithms;
 use crate::signal::traits::analysis::{
     DecimateFilterImpl, DecimateParams, HilbertResult, PeakParams, PeakResult,
     SignalAnalysisAlgorithms,
@@ -36,7 +38,7 @@ impl SignalAnalysisAlgorithms<CpuRuntime> for CpuClient {
         q: usize,
         params: DecimateParams,
     ) -> Result<Tensor<CpuRuntime>> {
-        decimate_cpu(x, q, params)
+        decimate_cpu(self, x, q, params)
     }
 
     fn find_peaks(
@@ -62,21 +64,13 @@ impl SignalAnalysisAlgorithms<CpuRuntime> for CpuClient {
 ///
 /// This is CPU-only because it uses IIR/FIR filtering which is inherently sequential.
 fn decimate_cpu(
+    client: &CpuClient,
     x: &Tensor<CpuRuntime>,
     q: usize,
     params: DecimateParams,
 ) -> Result<Tensor<CpuRuntime>> {
-    // CPU-specific: extract data for processing
-    let x_data: Vec<f64> = host_vec(x)?;
-    let n = x_data.len();
+    let n = len_1d(x, "x")?;
     let device = x.device();
-
-    if n == 0 {
-        return Err(Error::InvalidArgument {
-            arg: "x",
-            reason: "Input signal cannot be empty".to_string(),
-        });
-    }
 
     if q == 0 {
         return Err(Error::InvalidArgument {
@@ -89,20 +83,47 @@ fn decimate_cpu(
         return Ok(x.clone());
     }
 
-    // Design anti-aliasing filter
-    // Cutoff at 0.8 * Nyquist / q to prevent aliasing
-    let cutoff = 0.8 / q as f64;
-
-    // Apply filter
-    let filtered = match params.ftype {
+    let filtered: Vec<f64> = match params.ftype {
         DecimateFilterImpl::Iir => {
-            // Use simple IIR Butterworth lowpass
-            apply_butter_lowpass(&x_data, cutoff, params.n, params.zero_phase)
+            // Chebyshev type I with a ripple of 0.05 dB up to 0.8 of the new
+            // Nyquist frequency, which leaves the rest for its roll-off.
+            let design = client.cheby1(
+                params.n,
+                0.05,
+                &[0.8 / q as f64],
+                FilterType::Lowpass,
+                FilterOutput::Sos,
+                device,
+            )?;
+            let sos = design.as_sos().ok_or_else(|| {
+                Error::Internal("cheby1 did not return the second-order sections asked".to_string())
+            })?;
+            if params.zero_phase {
+                let padlen = (3 * (params.n + 1)).min(n - 1);
+                host_vec(&client.sosfiltfilt(sos, x, None, Some(padlen))?)?
+            } else {
+                host_vec(&client.sosfilt(sos, x, None)?.y)?
+            }
         }
         DecimateFilterImpl::Fir => {
-            // Use FIR lowpass
-            let fir_len = params.n * 2 * q + 1;
-            apply_fir_lowpass(&x_data, cutoff, fir_len)
+            // Linear phase, half way down at the new Nyquist frequency.
+            let too_long = || Error::InvalidArgument {
+                arg: "params",
+                reason: format!(
+                    "a filter of order {} for a factor of {q} is too long",
+                    params.n
+                ),
+            };
+            let half = params.n.checked_mul(q).ok_or_else(too_long)?;
+            let taps = half.checked_mul(2).ok_or_else(too_long)? + 1;
+            let x_data: Vec<f64> = host_vec(x)?;
+            let mut y = apply_fir_lowpass(&x_data, 0.5 / q as f64, taps);
+            if !params.zero_phase {
+                // As a causal filter gives it: later by half its length.
+                y.splice(0..0, std::iter::repeat_n(0.0, half.min(n)));
+                y.truncate(n);
+            }
+            y
         }
     };
 
@@ -139,12 +160,18 @@ fn find_peaks_cpu(x: &Tensor<CpuRuntime>, params: PeakParams) -> Result<PeakResu
         });
     }
 
-    // Find all local maxima
+    // Find all local maxima, a flat top counting as one peak at its middle
     let mut peaks: Vec<usize> = Vec::new();
-
-    for i in 1..n - 1 {
-        if x_data[i] > x_data[i - 1] && x_data[i] > x_data[i + 1] {
-            peaks.push(i);
+    let mut i = 1;
+    while i < n - 1 {
+        if x_data[i] > x_data[i - 1] {
+            let end = (i + 1..n).find(|&k| x_data[k] != x_data[i]).unwrap_or(n);
+            if end < n && x_data[end] < x_data[i] {
+                peaks.push((i + end - 1) / 2);
+            }
+            i = end;
+        } else {
+            i += 1;
         }
     }
 
@@ -169,25 +196,21 @@ fn find_peaks_cpu(x: &Tensor<CpuRuntime>, params: PeakParams) -> Result<PeakResu
         peaks = filter_by_distance(&peaks, &x_data, min_distance);
     }
 
-    // Compute prominences if requested
-    let prominences = if params.prominence.is_some() {
+    // Filter by prominence, then by width, which is measured from it
+    let prominences = if params.prominence.is_some() || params.width.is_some() {
+        let min_prominence = params.prominence.unwrap_or(f64::NEG_INFINITY);
+        let min_width = params.width.unwrap_or(f64::NEG_INFINITY);
         let proms = compute_prominences(&peaks, &x_data);
-
-        // Filter by prominence
-        if let Some(min_prom) = params.prominence {
-            let filtered: Vec<(usize, f64)> = peaks
-                .iter()
-                .zip(proms.iter())
-                .filter(|(_, p)| **p >= min_prom)
-                .map(|(i, p)| (*i, *p))
-                .collect();
-
-            peaks = filtered.iter().map(|(i, _)| *i).collect();
-            let new_proms: Vec<f64> = filtered.iter().map(|(_, p)| *p).collect();
-            Some(Tensor::from_slice(&new_proms, &[new_proms.len()], device)?)
-        } else {
-            Some(Tensor::from_slice(&proms, &[proms.len()], device)?)
-        }
+        let widths = compute_widths(&peaks, &proms, &x_data);
+        let (kept, proms): (Vec<usize>, Vec<f64>) = peaks
+            .iter()
+            .zip(proms)
+            .zip(widths)
+            .filter(|((_, p), w)| *p >= min_prominence && *w >= min_width)
+            .map(|((&i, p), _)| (i, p))
+            .unzip();
+        peaks = kept;
+        Some(Tensor::from_slice(&proms, &[proms.len()], device)?)
     } else {
         None
     };

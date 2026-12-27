@@ -32,7 +32,7 @@ where
             let end = if whole { 2.0 * PI } else { PI };
             (0..n).map(|i| i as f64 * end / n as f64).collect()
         }
-        FreqzSpec::Frequencies(ref tensor) => tensor.to_vec(),
+        FreqzSpec::Frequencies(ref tensor) => host_vec(tensor)?,
     };
 
     let n_freqs = w.len();
@@ -41,11 +41,8 @@ where
     let b_data: Vec<f64> = host_vec(b)?;
     let a_data: Vec<f64> = host_vec(a)?;
 
-    let _nb = b_data.len();
-    let _na = a_data.len();
-
     // Normalize by a[0]
-    let a0 = a_data[0];
+    let a0 = a_data.first().copied().unwrap_or(0.0);
     if a0.abs() < 1e-30 {
         return Err(Error::InvalidArgument {
             arg: "a",
@@ -121,7 +118,7 @@ where
                 let end = if whole { 2.0 * PI } else { PI };
                 (0..n).map(|i| i as f64 * end / n as f64).collect()
             }
-            FreqzSpec::Frequencies(ref tensor) => tensor.to_vec(),
+            FreqzSpec::Frequencies(ref tensor) => host_vec(tensor)?,
         };
         let n_freqs = w.len();
         return Ok(FreqzResult {
@@ -137,7 +134,7 @@ where
             let end = if whole { 2.0 * PI } else { PI };
             (0..n).map(|i| i as f64 * end / n as f64).collect()
         }
-        FreqzSpec::Frequencies(ref tensor) => tensor.to_vec(),
+        FreqzSpec::Frequencies(ref tensor) => host_vec(tensor)?,
     };
 
     let n_freqs = w.len();
@@ -220,9 +217,6 @@ where
     let b_data: Vec<f64> = host_vec(b)?;
     let a_data: Vec<f64> = host_vec(a)?;
     let device = w.device();
-
-    let _nb = b_data.len();
-    let _na = a_data.len();
 
     // Group delay = -d(phase)/dω
     // For numerical stability, use the formula:
