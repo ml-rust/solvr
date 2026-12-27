@@ -5,12 +5,15 @@
 use crate::DType;
 use crate::common::host_vec;
 
+use crate::spatial::impl_generic::icp::{cross3, dot3, normalize3};
 use crate::spatial::traits::mesh::{Mesh, SimplificationMethod, SmoothingMethod};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::error::{Error, Result};
 use numr::ops::{CompareOps, ScalarOps};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 // ============ Triangulation (Ear Clipping) ============
 
@@ -79,7 +82,12 @@ where
             // Check no other vertex inside this triangle
             let mut is_ear = true;
             for &idx in &indices {
-                if idx == prev || idx == curr || idx == next {
+                // A cut to a hole names its ends twice: such a twin of a corner
+                // does not lie inside.
+                if [prev, curr, next]
+                    .iter()
+                    .any(|&k| x(k) == x(idx) && y(k) == y(idx))
+                {
                     continue;
                 }
                 if point_in_triangle(
@@ -106,13 +114,24 @@ where
         }
 
         if !found_ear {
-            // Degenerate polygon — emit remaining as a triangle
+            // What is left has no area, or the check below refuses it
             break;
         }
     }
 
     if indices.len() == 3 {
         triangles.push([indices[0], indices[1], indices[2]]);
+    }
+
+    let covered: f64 = triangles
+        .iter()
+        .map(|&[a, b, c]| ((x(b) - x(a)) * (y(c) - y(a)) - (y(b) - y(a)) * (x(c) - x(a))).abs())
+        .sum();
+    if (covered - area2.abs()).abs() > 1e-9 * covered.max(area2.abs()) {
+        return Err(Error::InvalidArgument {
+            arg: "vertices",
+            reason: "The polygon crosses itself, so it has no triangulation".to_string(),
+        });
     }
 
     // Convert triangles to tensor
@@ -161,8 +180,7 @@ fn sign(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
 
 /// Simplify a mesh using Quadric Error Metrics.
 ///
-/// This is inherently sequential (greedy edge collapse), but quadric computation
-/// is parallelizable via tensor ops.
+/// Greedy edge collapse, cheapest first, is inherently sequential.
 pub fn mesh_simplify_impl<R, C>(
     client: &C,
     mesh: &Mesh<R>,
@@ -173,212 +191,357 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + CompareOps<R> + LinearAlgebraAlgorithms<R> + RuntimeClient<R>,
 {
-    let n_verts = mesh.vertices.shape()[0];
-    let n_dims = mesh.vertices.shape()[1];
-    let n_tris = mesh.triangles.shape()[0];
+    let (&[n_verts, n_dims @ (2 | 3)], &[n_tris, 3]) =
+        (mesh.vertices.shape(), mesh.triangles.shape())
+    else {
+        return Err(Error::InvalidArgument {
+            arg: "mesh",
+            reason: format!(
+                "Expected vertices [n, 2] or [n, 3] and triangles [m, 3], got {:?} and {:?}",
+                mesh.vertices.shape(),
+                mesh.triangles.shape()
+            ),
+        });
+    };
 
     if target_faces >= n_tris {
         return Ok(mesh.clone());
     }
 
-    // Extract data — QEM is inherently sequential (greedy collapses)
     let verts: Vec<f64> = host_vec(&mesh.vertices)?;
+    let vertices: Vec<[f64; 3]> = verts
+        .chunks(n_dims)
+        .map(|v| [v[0], v[1], v.get(2).copied().unwrap_or(0.0)])
+        .collect();
     let tris: Vec<f64> = host_vec(&mesh.triangles)?;
-
-    let mut vertices: Vec<[f64; 3]> = Vec::with_capacity(n_verts);
-    for i in 0..n_verts {
-        let mut v = [0.0; 3];
-        for d in 0..n_dims.min(3) {
-            v[d] = verts[i * n_dims + d];
-        }
-        vertices.push(v);
+    if let Some(bad) = tris.iter().find(|&&i| !(0.0..n_verts as f64).contains(&i)) {
+        return Err(Error::InvalidArgument {
+            arg: "mesh",
+            reason: format!("Triangle corner {bad} is not one of the {n_verts} vertices"),
+        });
     }
+    let faces: Vec<[usize; 3]> = tris
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|t| t.map(|i| i as usize))
+        .collect();
 
-    let mut faces: Vec<[usize; 3]> = Vec::with_capacity(n_tris);
-    for i in 0..n_tris {
-        faces.push([
-            tris[i * 3] as usize,
-            tris[i * 3 + 1] as usize,
-            tris[i * 3 + 2] as usize,
-        ]);
-    }
-
-    // Compute initial quadrics for each vertex
-    let mut quadrics = vec![[0.0f64; 10]; vertices.len()]; // Symmetric 4x4 stored as 10 values
-
-    for face in &faces {
-        let v0 = vertices[face[0]];
-        let v1 = vertices[face[1]];
-        let v2 = vertices[face[2]];
-
-        // Face plane: ax + by + cz + d = 0
-        let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-        let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
-        let nx = e1[1] * e2[2] - e1[2] * e2[1];
-        let ny = e1[2] * e2[0] - e1[0] * e2[2];
-        let nz = e1[0] * e2[1] - e1[1] * e2[0];
-        let len = (nx * nx + ny * ny + nz * nz).sqrt();
-        if len < 1e-15 {
-            continue;
-        }
-        let (a, b, c) = (nx / len, ny / len, nz / len);
-        let d = -(a * v0[0] + b * v0[1] + c * v0[2]);
-
-        // Fundamental quadric: p * p^T where p = (a, b, c, d)
-        let q = [
-            a * a,
-            a * b,
-            a * c,
-            a * d,
-            b * b,
-            b * c,
-            b * d,
-            c * c,
-            c * d,
-            d * d,
-        ];
-
-        for &vi in face {
-            for k in 0..10 {
-                quadrics[vi][k] += q[k];
-            }
-        }
-    }
-
-    // Greedy edge collapse
-    let mut removed = vec![false; faces.len()];
-    let mut vertex_map: Vec<usize> = (0..vertices.len()).collect();
-
-    fn find_root(map: &[usize], mut i: usize) -> usize {
-        while map[i] != i {
-            i = map[i];
-        }
-        i
-    }
-
-    let mut current_faces = n_tris;
-
-    while current_faces > target_faces {
-        // Find cheapest edge collapse
-        let mut best_cost = f64::INFINITY;
-        let mut best_edge = (0, 0);
-        let mut best_pos = [0.0; 3];
-
-        for (fi, face) in faces.iter().enumerate() {
-            if removed[fi] {
-                continue;
-            }
-            for edge in [(0, 1), (1, 2), (2, 0)] {
-                let vi = find_root(&vertex_map, face[edge.0]);
-                let vj = find_root(&vertex_map, face[edge.1]);
-                if vi == vj {
-                    continue;
-                }
-
-                // Optimal position: midpoint (simple, avoids solving potentially singular 4x4)
-                let pos = [
-                    (vertices[vi][0] + vertices[vj][0]) * 0.5,
-                    (vertices[vi][1] + vertices[vj][1]) * 0.5,
-                    (vertices[vi][2] + vertices[vj][2]) * 0.5,
-                ];
-
-                // Cost = v^T (Q1+Q2) v
-                let mut combined_q = [0.0; 10];
-                for k in 0..10 {
-                    combined_q[k] = quadrics[vi][k] + quadrics[vj][k];
-                }
-                let cost = eval_quadric(&combined_q, &pos);
-
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_edge = (vi, vj);
-                    best_pos = pos;
-                }
-            }
-        }
-
-        if best_cost.is_infinite() {
-            break;
-        }
-
-        let (vi, vj) = best_edge;
-        // Merge vj into vi
-        vertices[vi] = best_pos;
-        let qj_copy = quadrics[vj];
-        for k in 0..10 {
-            quadrics[vi][k] += qj_copy[k];
-        }
-        vertex_map[vj] = vi;
-
-        // Remove degenerate faces
-        for (fi, face) in faces.iter().enumerate() {
-            if removed[fi] {
-                continue;
-            }
-            let a = find_root(&vertex_map, face[0]);
-            let b = find_root(&vertex_map, face[1]);
-            let c = find_root(&vertex_map, face[2]);
-            if a == b || b == c || a == c {
-                removed[fi] = true;
-                current_faces -= 1;
-            }
-        }
-    }
+    let mut collapse = EdgeCollapse::new(vertices, faces);
+    collapse.run(target_faces);
 
     // Rebuild mesh
+    let mut place = vec![0.0; n_verts];
     let mut new_verts: Vec<f64> = Vec::new();
-    let mut vert_remap: Vec<Option<usize>> = vec![None; vertices.len()];
-    let mut new_idx = 0;
-
-    for i in 0..vertices.len() {
-        let root = find_root(&vertex_map, i);
-        if root == i && vert_remap[i].is_none() {
-            vert_remap[i] = Some(new_idx);
-            new_verts.extend_from_slice(&vertices[i][..n_dims.min(3)]);
-            new_idx += 1;
+    for (i, vertex) in collapse.vertices.iter().enumerate() {
+        if collapse.alive[i] {
+            place[i] = (new_verts.len() / n_dims) as f64;
+            new_verts.extend_from_slice(&vertex[..n_dims]);
         }
     }
+    let new_tris: Vec<f64> = collapse
+        .faces
+        .iter()
+        .flatten()
+        .flat_map(|face| face.map(|i| place[i]))
+        .collect();
 
-    // Ensure all roots are mapped
-    for i in 0..vertices.len() {
-        let root = find_root(&vertex_map, i);
-        if vert_remap[root].is_none() {
-            vert_remap[root] = Some(new_idx);
-            new_verts.extend_from_slice(&vertices[root][..n_dims.min(3)]);
-            new_idx += 1;
+    let device = client.device();
+    Ok(Mesh {
+        vertices: Tensor::from_slice(&new_verts, &[new_verts.len() / n_dims, n_dims], device)?,
+        triangles: Tensor::from_slice(&new_tris, &[new_tris.len() / 3, 3], device)?,
+        normals: None,
+    })
+}
+
+/// How much more a step off the border costs than one off the surface.
+const BORDER_WEIGHT: f64 = 1000.0;
+
+/// A mesh whose edges are being collapsed, cheapest first.
+struct EdgeCollapse {
+    vertices: Vec<[f64; 3]>,
+    alive: Vec<bool>,
+    /// The corners of each face, or none once it collapsed.
+    faces: Vec<Option<[usize; 3]>>,
+    /// The faces around each vertex.
+    around: Vec<Vec<usize>>,
+    /// Per vertex, the squared distances to its planes as a symmetric 4x4 matrix
+    /// stored as 10 values.
+    quadrics: Vec<[f64; 10]>,
+    /// How often each vertex changed, which outdates the costs of its edges.
+    changes: Vec<usize>,
+}
+
+/// An edge and the cost of collapsing it, the cheapest of which is the greatest.
+struct Candidate {
+    cost: f64,
+    edge: (usize, usize),
+    changes: (usize, usize),
+    position: [f64; 3],
+}
+
+impl PartialEq for Candidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Candidate {}
+impl PartialOrd for Candidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Candidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // The edge settles ties, so that every run collapses alike.
+        other
+            .cost
+            .total_cmp(&self.cost)
+            .then_with(|| other.edge.cmp(&self.edge))
+    }
+}
+
+impl EdgeCollapse {
+    fn new(vertices: Vec<[f64; 3]>, faces: Vec<[usize; 3]>) -> Self {
+        let n = vertices.len();
+        let mut mesh = Self {
+            vertices,
+            alive: vec![true; n],
+            faces: Vec::with_capacity(faces.len()),
+            around: vec![Vec::new(); n],
+            quadrics: vec![[0.0; 10]; n],
+            changes: vec![0; n],
+        };
+        for face in faces {
+            let [a, b, c] = face;
+            if a == b || b == c || a == c {
+                continue;
+            }
+            for corner in face {
+                mesh.around[corner].push(mesh.faces.len());
+            }
+            mesh.faces.push(Some(face));
         }
+        for face in mesh.faces.clone().into_iter().flatten() {
+            let normal = mesh.normal(face);
+            let len = dot3(normal, normal).sqrt();
+            let Some(unit) = normalize3(normal) else {
+                continue;
+            };
+            let [a, b, c] = face;
+            mesh.add_plane(unit, len / 2.0, &face);
+            // Along the border a plane across the face keeps the outline.
+            for (i, j) in [(a, b), (b, c), (c, a)] {
+                if mesh.shared(i, j).count() == 1 {
+                    let edge = sub(mesh.vertices[j], mesh.vertices[i]);
+                    if let Some(across) = normalize3(cross3(edge, unit)) {
+                        mesh.add_plane(across, BORDER_WEIGHT * dot3(edge, edge), &[i, j]);
+                    }
+                }
+            }
+        }
+        mesh
     }
 
-    let mut new_tris: Vec<f64> = Vec::new();
-    let mut n_new_tris = 0;
-    for (fi, face) in faces.iter().enumerate() {
-        if removed[fi] {
-            continue;
-        }
-        let a = find_root(&vertex_map, face[0]);
-        let b = find_root(&vertex_map, face[1]);
-        let c = find_root(&vertex_map, face[2]);
-        #[allow(clippy::collapsible_if)]
-        if a != b && b != c && a != c {
-            if let (Some(ia), Some(ib), Some(ic)) = (vert_remap[a], vert_remap[b], vert_remap[c]) {
-                new_tris.push(ia as f64);
-                new_tris.push(ib as f64);
-                new_tris.push(ic as f64);
-                n_new_tris += 1;
+    /// Twice the area of a face along its normal.
+    fn normal(&self, face: [usize; 3]) -> [f64; 3] {
+        let [a, b, c] = face.map(|i| self.vertices[i]);
+        cross3(sub(b, a), sub(c, a))
+    }
+
+    /// Adds the plane through `at[0]` with the unit normal `n` to the vertices `at`.
+    fn add_plane(&mut self, n: [f64; 3], weight: f64, at: &[usize]) {
+        let p = [n[0], n[1], n[2], -dot3(n, self.vertices[at[0]])];
+        for &i in at {
+            let mut k = 0;
+            for r in 0..4 {
+                for c in r..4 {
+                    self.quadrics[i][k] += weight * p[r] * p[c];
+                    k += 1;
+                }
             }
         }
     }
 
-    let n_new_verts = new_idx;
-    let device = client.device();
-    let new_v_tensor = Tensor::from_slice(&new_verts, &[n_new_verts, n_dims.min(3)], device)?;
-    let new_t_tensor = Tensor::from_slice(&new_tris, &[n_new_tris, 3], device)?;
+    /// The faces on both `i` and `j`.
+    fn shared(&self, i: usize, j: usize) -> impl Iterator<Item = usize> + '_ {
+        self.around[i]
+            .iter()
+            .copied()
+            .filter(move |&f| self.faces[f].is_some_and(|face| face.contains(&j)))
+    }
 
-    Ok(Mesh {
-        vertices: new_v_tensor,
-        triangles: new_t_tensor,
-        normals: None,
-    })
+    /// The vertices joined to `i`, each once.
+    fn neighbors(&self, i: usize) -> Vec<usize> {
+        let mut all: Vec<usize> = self.around[i]
+            .iter()
+            .filter_map(|&f| self.faces[f])
+            .flatten()
+            .filter(|&v| v != i)
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    fn candidate(&self, i: usize, j: usize) -> Candidate {
+        let (i, j) = (i.min(j), i.max(j));
+        let q: [f64; 10] = std::array::from_fn(|k| self.quadrics[i][k] + self.quadrics[j][k]);
+        let (a, b) = (self.vertices[i], self.vertices[j]);
+        let middle = std::array::from_fn(|k| (a[k] + b[k]) / 2.0);
+        let edge = sub(b, a);
+        let square = dot3(edge, edge);
+        // Where the quadric is flat its lowest point can lie anywhere.
+        let lowest = lowest_point(&q).filter(|&p| {
+            let off = sub(p, middle);
+            dot3(off, off) <= square
+        });
+        let mut best = (f64::INFINITY, middle);
+        for p in [Some(a), Some(b), Some(middle), lowest]
+            .into_iter()
+            .flatten()
+        {
+            let cost = eval_quadric(&q, &p);
+            if cost < best.0 {
+                best = (cost, p);
+            }
+        }
+        Candidate {
+            // Among edges that cost nothing the short ones go first.
+            cost: best.0.max(0.0) + 1e-9 * square * square,
+            edge: (i, j),
+            changes: (self.changes[i], self.changes[j]),
+            position: best.1,
+        }
+    }
+
+    /// Whether the collapse keeps the surface a surface and turns no face over.
+    fn is_sound(&self, candidate: &Candidate) -> bool {
+        let (i, j) = candidate.edge;
+        let sides = self.shared(i, j).count();
+        let others = self.neighbors(j);
+        let common = self
+            .neighbors(i)
+            .into_iter()
+            .filter(|v| others.binary_search(v).is_ok())
+            .count();
+        // Any other common neighbor would leave two faces back to back, and an
+        // inner edge from border to border would pinch the surface in two.
+        if common != sides || (sides == 2 && self.on_border(i) && self.on_border(j)) {
+            return false;
+        }
+        // The last faces of a closed piece have nowhere to go.
+        if sides == 2 && self.around[i].len() == 3 && self.around[j].len() == 3 {
+            return false;
+        }
+        [(i, j), (j, i)].into_iter().all(|(moved, other)| {
+            self.around[moved]
+                .iter()
+                .filter_map(|&f| self.faces[f])
+                .filter(|face| !face.contains(&other))
+                .all(|face| {
+                    let before = self.normal(face);
+                    let [a, b, c] = face.map(|v| {
+                        if v == moved {
+                            candidate.position
+                        } else {
+                            self.vertices[v]
+                        }
+                    });
+                    let after = cross3(sub(b, a), sub(c, a));
+                    let sizes = (dot3(before, before) * dot3(after, after)).sqrt();
+                    // A face without an area has no side to turn over.
+                    dot3(before, before) == 0.0
+                        || (dot3(after, after) > 1e-20 * dot3(before, before)
+                            && dot3(before, after) > 0.2 * sizes)
+                })
+        })
+    }
+
+    fn on_border(&self, i: usize) -> bool {
+        self.neighbors(i)
+            .into_iter()
+            .any(|j| self.shared(i, j).count() == 1)
+    }
+
+    /// Moves `i` to the candidate's position and gives it all that `j` had.
+    /// Returns how many faces went.
+    fn apply(&mut self, candidate: &Candidate) -> usize {
+        let (i, j) = candidate.edge;
+        let gone: Vec<usize> = self.shared(i, j).collect();
+        for &f in &gone {
+            for corner in self.faces[f].take().into_iter().flatten() {
+                self.around[corner].retain(|&g| g != f);
+            }
+        }
+        for f in std::mem::take(&mut self.around[j]) {
+            if let Some(face) = &mut self.faces[f] {
+                *face = face.map(|v| if v == j { i } else { v });
+            }
+            self.around[i].push(f);
+        }
+        self.vertices[i] = candidate.position;
+        self.alive[j] = false;
+        for k in 0..10 {
+            self.quadrics[i][k] += self.quadrics[j][k];
+        }
+        self.changes[i] += 1;
+        self.changes[j] += 1;
+        gone.len()
+    }
+
+    /// Collapses edges until `target` faces are left or no sound one remains.
+    fn run(&mut self, target: usize) {
+        let mut left = self.faces.len();
+        loop {
+            // An edge refused earlier may do after its surroundings changed.
+            let mut queue: BinaryHeap<Candidate> = (0..self.vertices.len())
+                .flat_map(|i| {
+                    let onward = self.neighbors(i).into_iter().filter(move |&j| j > i);
+                    onward.map(move |j| (i, j))
+                })
+                .map(|(i, j)| self.candidate(i, j))
+                .collect();
+            let before = left;
+            while left > target {
+                let Some(next) = queue.pop() else { break };
+                let (i, j) = next.edge;
+                if next.changes != (self.changes[i], self.changes[j]) || !self.is_sound(&next) {
+                    continue;
+                }
+                left -= self.apply(&next);
+                for k in self.neighbors(i) {
+                    queue.push(self.candidate(i, k));
+                }
+            }
+            if left <= target || left == before {
+                return;
+            }
+        }
+    }
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+/// Where a quadric is least, unless that is a whole line or plane.
+fn lowest_point(q: &[f64; 10]) -> Option<[f64; 3]> {
+    let rows = [[q[0], q[1], q[2]], [q[1], q[4], q[5]], [q[2], q[5], q[7]]];
+    let minors = [
+        cross3(rows[1], rows[2]),
+        cross3(rows[2], rows[0]),
+        cross3(rows[0], rows[1]),
+    ];
+    let det = dot3(rows[0], minors[0]);
+    let size = (q[0] + q[4] + q[7]) / 3.0;
+    if det <= 1e-6 * size.powi(3) {
+        return None;
+    }
+    let rhs = [-q[3], -q[6], -q[8]];
+    Some(std::array::from_fn(|r| {
+        (0..3).map(|c| minors[c][r] * rhs[c]).sum::<f64>() / det
+    }))
 }
 
 fn eval_quadric(q: &[f64; 10], v: &[f64; 3]) -> f64 {

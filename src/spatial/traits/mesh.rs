@@ -10,7 +10,7 @@ use numr::tensor::Tensor;
 pub struct Mesh<R: Runtime<DType = DType>> {
     /// Vertex positions, shape [n_vertices, n_dims].
     pub vertices: Tensor<R>,
-    /// Triangle indices, shape [n_triangles, 3] (I64 dtype).
+    /// Triangle indices as whole `F64` numbers, shape [n_triangles, 3].
     pub triangles: Tensor<R>,
     /// Optional per-vertex normals, shape [n_vertices, n_dims].
     pub normals: Option<Tensor<R>>,
@@ -49,9 +49,16 @@ pub trait MeshAlgorithms<R: Runtime<DType = DType>> {
     ///
     /// # Returns
     /// A Mesh with the input vertices and computed triangle indices.
+    ///
+    /// # Errors
+    /// When the polygon crosses itself. It may touch itself, as one does whose
+    /// hole is joined to the outline by a cut.
     fn triangulate_polygon(&self, vertices: &Tensor<R>) -> Result<Mesh<R>>;
 
     /// Simplify a mesh by reducing the number of faces.
+    ///
+    /// Keeps the outline of an open mesh and turns no face over, so it can end
+    /// with more faces than asked for.
     ///
     /// # Arguments
     /// * `mesh` - Input triangle mesh

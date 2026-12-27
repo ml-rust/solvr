@@ -99,8 +99,18 @@ where
         });
     }
 
-    let src_pts = extract_points_3d(source, "register_icp_point_to_plane")?;
-    let tgt_pts = extract_points_3d(target, "register_icp_point_to_plane")?;
+    let mut src_pts = extract_points_3d(source, "register_icp_point_to_plane")?;
+    let mut tgt_pts = extract_points_3d(target, "register_icp_point_to_plane")?;
+
+    // Turning about a far origin, as map coordinates have it, looks the same as
+    // moving. The fit is made about the center of the target.
+    let center: [f64; 3] =
+        std::array::from_fn(|k| tgt_pts.iter().map(|p| p[k]).sum::<f64>() / tgt_n as f64);
+    for p in src_pts.iter_mut().chain(&mut tgt_pts) {
+        for k in 0..3 {
+            p[k] -= center[k];
+        }
+    }
 
     let corr_cell = (config.max_correspondence_dist * 0.5).max(0.05);
     let target_grid = SpatialHashGrid::build(&tgt_pts, corr_cell);
@@ -202,6 +212,12 @@ where
             break;
         }
         prev_rms = rms_residual;
+    }
+
+    // Back to the given coordinates: R (p - center) + t + center.
+    let turned = transform.apply(center);
+    for k in 0..3 {
+        transform.translation[k] += center[k] - (turned[k] - transform.translation[k]);
     }
 
     Ok(IcpResult {
@@ -434,6 +450,7 @@ pub(super) fn estimate_pca_normals(points: &[[f64; 3]], k: usize) -> Vec<[f64; 3
 /// symmetric matrix using exact cyclic Jacobi rotations.
 pub(super) fn smallest_eigenvector_sym3(mut a: [[f64; 3]; 3]) -> [f64; 3] {
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let negligible = 1e-15 * (a[0][0].abs() + a[1][1].abs() + a[2][2].abs());
 
     for _ in 0..32 {
         let mut p = 0usize;
@@ -449,7 +466,7 @@ pub(super) fn smallest_eigenvector_sym3(mut a: [[f64; 3]; 3]) -> [f64; 3] {
             p = 1;
             q = 2;
         }
-        if max_off < 1e-15 {
+        if max_off <= negligible {
             break;
         }
 
