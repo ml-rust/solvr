@@ -9,6 +9,49 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 ---
 
+## [Unreleased]
+
+### Breaking
+
+- `firwin` and `firwin2` cutoffs now run from 0 to 1 at half the sample rate as in SciPy, so double any cutoff given as a fraction of the sample rate.
+- `firwin2` now returns 64-bit coefficients.
+- `orthogonal_procrustes` now returns the matrix that maps its first argument to its second, so drop any transpose applied to work around the old result.
+- Highpass and bandstop FIR designs now require an odd number of taps.
+- Elliptic designs now require more stopband attenuation than passband ripple, and Bessel designs stop at order 25.
+- `lfilter` and `sosfilt` now reject signals that are not one-dimensional instead of filtering their rows as one signal.
+- Combining batches of rotations of different sizes now returns an error.
+- Discrete wavelet transforms now return an error for orders without coefficients instead of using another wavelet, and give coefficients of the length PyWavelets gives.
+
+### Added
+
+- `ExtensionMode` and `Dwt2dResult` are now exported.
+- `Wavelet::evaluate_complex` returns both parts of a continuous wavelet.
+- One vector can now be turned by a batch of rotations.
+
+### Changed
+
+- Zero-phase filters now start settled on the first sample, which removes the transients at both ends of the signal.
+- Resampling now accepts any length and ratio exactly instead of only suiting lengths that are powers of two.
+- Peak finding now finds flat-topped peaks at their middle and honors the minimum width.
+- Rotation vectors now take the short way round, with a length of at most pi.
+- Rotations now keep the data type of their input, so 32-bit rotations turn 32-bit vectors.
+- Mesh simplification now keeps the outline of open meshes, never turns a face over, and is much faster on large meshes.
+- Polygon triangulation now handles holes joined by a cut and returns an error for polygons that cross themselves.
+
+### Fixed
+
+- Butterworth, Chebyshev, elliptic, and Bessel filters now have the gain, ripple, and attenuation asked for.
+- Conversions between transfer function, zero-pole, second-order section, and state-space forms now describe the same filter.
+- `minimum_phase` now returns a minimum-phase filter instead of the first half of its input.
+- Decimation no longer lets aliases through and no longer dulls the band it keeps.
+- Inverse wavelet transforms now return the original signal in one and two dimensions, and Morlet transforms now have an imaginary part.
+- Spectrum scaling of periodograms and Welch estimates now returns the squared amplitude, and spectral windows are now periodic.
+- Lomb-Scargle periodograms no longer return NaN at frequency zero.
+- Procrustes scaling is now optimal when a reflection is ruled out.
+- Interpolating between close rotations now returns a rotation.
+- Spherical Voronoi regions and areas are now correct when the points leave part of the sphere empty or share corners.
+- Point cloud registration now converges on clouds far from the origin, such as those in map coordinates.
+
 ## [0.8.0] - 2026-12-27
 
 ### Breaking
