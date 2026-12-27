@@ -319,3 +319,26 @@ fn test_csf_validation_errors() {
     };
     assert!(client.classify_ground_csf(&pts_huge, &fine_cfg).is_err());
 }
+
+#[test]
+fn a_small_time_step_still_drops_the_cloth() {
+    let (client, device) = setup();
+    // Flat ground at 5 m with one canopy point, and steps of 2e-5 m at first.
+    let mut flat: Vec<f64> = (0..36)
+        .flat_map(|i| [(i % 6) as f64, (i / 6) as f64, 5.0])
+        .collect();
+    flat.extend([2.5, 2.5, 9.0]);
+    let points = Tensor::<CpuRuntime>::from_slice(&flat, &[37, 3], &device).unwrap();
+    let config = CsfConfig {
+        cloth_resolution: 1.0,
+        rigidness: 3,
+        time_step: 0.01,
+        gravity: 0.2,
+        max_iterations: 5000,
+        class_threshold: 0.5,
+    };
+    let result = client.classify_ground_csf(&points, &config).unwrap();
+    assert!(result.iterations > 1);
+    assert_eq!(result.ground_indices.len(), 36);
+    assert_eq!(result.off_ground_indices, [36]);
+}

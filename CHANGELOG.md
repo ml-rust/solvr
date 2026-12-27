@@ -52,6 +52,9 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 - Interpolating between close rotations now returns a rotation.
 - Spherical Voronoi regions and areas are now correct when the points leave part of the sphere empty or share corners.
 - Point cloud registration now converges on clouds far from the origin, such as those in map coordinates.
+- Mesh smoothing now needs memory for the edges of a mesh instead of the square of its vertices, and accepts 32-bit vertices.
+- Mesh smoothing now leaves a vertex that belongs to no triangle in place instead of moving it towards the origin.
+- Ground classification with the cloth filter no longer stops before the cloth falls when the time step is small.
 
 ## [0.8.0] - 2026-12-27
 

@@ -101,6 +101,8 @@ where
     let mut movable = vec![true; total_nodes];
 
     let gravity_step = config.gravity * config.time_step * config.time_step;
+    // The first step of the fall is one gravity step, which must not count as settled.
+    let settled = CONVERGENCE_TOL.min(0.5 * gravity_step);
     let mut iterations = 0usize;
 
     for iter in 0..config.max_iterations {
@@ -155,7 +157,7 @@ where
             }
         }
 
-        if max_delta < CONVERGENCE_TOL {
+        if max_delta < settled {
             break;
         }
     }

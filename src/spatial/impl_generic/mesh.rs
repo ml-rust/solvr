@@ -3,13 +3,13 @@
 //! Provides ear clipping triangulation, QEM mesh simplification,
 //! and Laplacian/Taubin mesh smoothing.
 use crate::DType;
-use crate::common::host_vec;
+use crate::common::{host_vec, tensor_of};
 
 use crate::spatial::impl_generic::icp::{cross3, dot3, normalize3};
 use crate::spatial::traits::mesh::{Mesh, SimplificationMethod, SmoothingMethod};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::error::{Error, Result};
-use numr::ops::{CompareOps, ScalarOps};
+use numr::ops::{CompareOps, IndexingOps, ScalarOps, ScatterReduceOp};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 use std::cmp::Ordering;
@@ -567,11 +567,35 @@ fn eval_quadric(q: &[f64; 10], v: &[f64; 3]) -> f64 {
 
 // ============ Mesh Smoothing (Laplacian/Taubin) ============
 
-/// Smooth a mesh using Laplacian or Taubin smoothing (fully on-device).
+/// The two ends of every edge of `triangles`, once in each direction, sorted by the first.
+fn directed_edges(triangles: &[f64], n_verts: usize) -> Result<Vec<(usize, usize)>> {
+    let mut edges = Vec::with_capacity(triangles.len() * 2);
+    for corners in triangles.as_chunks::<3>().0 {
+        if let Some(bad) = corners.iter().find(|&&v| !(v >= 0.0 && v < n_verts as f64)) {
+            return Err(Error::InvalidArgument {
+                arg: "mesh",
+                reason: format!("a triangle names vertex {bad}, but there are {n_verts} vertices"),
+            });
+        }
+        let [a, b, c] = corners.map(|v| v as usize);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if u != v {
+                edges.extend([(u, v), (v, u)]);
+            }
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    Ok(edges)
+}
+
+/// Smooth a mesh using Laplacian or Taubin smoothing.
 ///
-/// Builds adjacency from triangles, then iteratively applies:
+/// Builds the edge list from the triangles, then iteratively applies on the device:
 /// - Laplacian: v_new = v + lambda * (avg_neighbors - v)
 /// - Taubin: alternate Laplacian with lambda (smooth) and mu (inflate)
+///
+/// A vertex in no triangle stays where it is.
 pub fn mesh_smooth_impl<R, C>(
     client: &C,
     mesh: &Mesh<R>,
@@ -580,73 +604,57 @@ pub fn mesh_smooth_impl<R, C>(
 ) -> Result<Mesh<R>>
 where
     R: Runtime<DType = DType>,
-    C: ScalarOps<R> + CompareOps<R> + RuntimeClient<R>,
+    C: ScalarOps<R> + CompareOps<R> + IndexingOps<R> + RuntimeClient<R>,
 {
-    let n_verts = mesh.vertices.shape()[0];
-    let n_tris = mesh.triangles.shape()[0];
+    let &[n_verts, n_dims] = mesh.vertices.shape() else {
+        return Err(Error::ShapeMismatch {
+            expected: vec![0, 0],
+            got: mesh.vertices.shape().to_vec(),
+        });
+    };
 
-    if iterations == 0 {
+    // The edges come from the triangle indices on the host (API boundary).
+    let edges = directed_edges(&host_vec::<f64, R>(&mesh.triangles)?, n_verts)?;
+    if iterations == 0 || edges.is_empty() {
         return Ok(mesh.clone());
     }
 
-    // Build adjacency matrix from triangles.
-    // We need to extract triangle indices (API boundary) to build adjacency.
-    let tri_data: Vec<f64> = host_vec(&mesh.triangles)?;
-
-    // Build adjacency as a dense matrix [n_verts, n_verts] (1 if connected)
     let device = client.device();
-    let mut adj_data = vec![0.0f64; n_verts * n_verts];
-    let mut degree = vec![0.0f64; n_verts];
-
-    for i in 0..n_tris {
-        let a = tri_data[i * 3] as usize;
-        let b = tri_data[i * 3 + 1] as usize;
-        let c = tri_data[i * 3 + 2] as usize;
-        for &(u, v) in &[(a, b), (b, c), (a, c)] {
-            if adj_data[u * n_verts + v] == 0.0 {
-                adj_data[u * n_verts + v] = 1.0;
-                adj_data[v * n_verts + u] = 1.0;
-                degree[u] += 1.0;
-                degree[v] += 1.0;
-            }
-        }
+    let dtype = mesh.vertices.dtype();
+    let n_edges = edges.len();
+    let mut degree = vec![0usize; n_verts];
+    for &(u, _) in &edges {
+        degree[u] += 1;
     }
+    let weights: Vec<f64> = edges.iter().map(|&(u, _)| 1.0 / degree[u] as f64).collect();
+    let from: Vec<i64> = edges.iter().map(|&(u, _)| u as i64).collect();
+    let to: Vec<i64> = edges.iter().map(|&(_, v)| v as i64).collect();
+    let rows: Vec<i64> = from
+        .iter()
+        .flat_map(|&u| std::iter::repeat_n(u, n_dims))
+        .collect();
 
-    // Build normalized adjacency: L[i,j] = adj[i,j] / degree[i]
-    // So L @ V gives average neighbor positions
-    let mut lap_data = vec![0.0f64; n_verts * n_verts];
-    for i in 0..n_verts {
-        if degree[i] > 0.0 {
-            for j in 0..n_verts {
-                lap_data[i * n_verts + j] = adj_data[i * n_verts + j] / degree[i];
-            }
-        }
-    }
+    let weights = tensor_of::<R>(&weights, &[n_edges, 1], dtype, device)?;
+    let from = Tensor::from_slice(&from, &[n_edges], device)?;
+    let to = Tensor::from_slice(&to, &[n_edges], device)?;
+    let rows = Tensor::from_slice(&rows, &[n_edges, n_dims], device)?;
+    let zeros = Tensor::zeros(&[n_verts, n_dims], dtype, device)?;
 
-    let lap_matrix = Tensor::from_slice(&lap_data, &[n_verts, n_verts], device)?;
-
-    let mut verts = mesh.vertices.clone();
+    let mut verts = mesh.vertices.contiguous()?;
 
     for iter in 0..iterations {
-        // avg_neighbors = L @ verts
-        let avg = client.matmul(&lap_matrix, &verts)?;
+        // delta = avg_neighbors - verts, summed over the weighted edges of each vertex.
+        let starts = client.index_select(&verts, 0, &from)?;
+        let ends = client.index_select(&verts, 0, &to)?;
+        let steps = client.mul(&client.sub(&ends, &starts)?, &weights)?;
+        let delta = client.scatter_reduce(&zeros, 0, &rows, &steps, ScatterReduceOp::Sum, true)?;
 
-        // delta = avg - verts
-        let delta = client.sub(&avg, &verts)?;
-
-        let lambda = match method {
+        let factor = match method {
             SmoothingMethod::Laplacian { lambda } => lambda,
-            SmoothingMethod::Taubin { lambda, mu } => {
-                if iter % 2 == 0 {
-                    lambda
-                } else {
-                    mu
-                }
-            }
+            SmoothingMethod::Taubin { lambda, .. } if iter % 2 == 0 => lambda,
+            SmoothingMethod::Taubin { mu, .. } => mu,
         };
-
-        // v_new = v + lambda * delta
-        let update = client.mul_scalar(&delta, lambda)?;
+        let update = client.mul_scalar(&delta, factor)?;
         verts = client.add(&verts, &update)?;
     }
 
@@ -736,6 +744,74 @@ mod tests {
 
         // Smoothed vertices should be closer together
         assert_eq!(smoothed.vertices.shape(), mesh.vertices.shape());
+    }
+
+    #[test]
+    fn smoothing_moves_vertices_to_the_mean_of_their_neighbours() {
+        let (client, device) = setup();
+        // Two triangles that share the edge 1-2, and vertex 4 in no triangle.
+        let vertices = [0.0f32, 0.0, 4.0, 0.0, 0.0, 4.0, 4.0, 4.0, 9.0, 7.0];
+        let mesh = Mesh {
+            vertices: Tensor::<CpuRuntime>::from_slice(&vertices, &[5, 2], &device).unwrap(),
+            triangles: Tensor::from_slice(&[0.0, 1.0, 2.0, 1.0, 3.0, 2.0], &[2, 3], &device)
+                .unwrap(),
+            normals: None,
+        };
+        let method = SmoothingMethod::Laplacian { lambda: 0.5 };
+        let smoothed = mesh_smooth_impl(&client, &mesh, 1, method).unwrap();
+        let got: Vec<f32> = smoothed.vertices.to_vec();
+        let third = 4.0 / 3.0;
+        let expected = [
+            1.0,
+            1.0,
+            2.0 + third / 2.0,
+            2.0 * third / 2.0,
+            2.0 * third / 2.0,
+            2.0 + third / 2.0,
+            3.0,
+            3.0,
+            9.0,
+            7.0,
+        ];
+        for (g, e) in got.iter().zip(expected) {
+            assert!((g - e).abs() < 1e-5, "{got:?} vs {expected:?}");
+        }
+    }
+
+    #[test]
+    fn smoothing_a_large_mesh_needs_memory_for_its_edges_only() {
+        let (client, device) = setup();
+        // A strip of 200 000 vertices. A dense matrix of them would take 320 GB.
+        let n = 200_000;
+        let vertices: Vec<f64> = (0..n).flat_map(|i| [i as f64, (i % 2) as f64]).collect();
+        let triangles: Vec<f64> = (0..n - 2)
+            .flat_map(|i| [i as f64, (i + 1) as f64, (i + 2) as f64])
+            .collect();
+        let mesh = Mesh {
+            vertices: Tensor::<CpuRuntime>::from_slice(&vertices, &[n, 2], &device).unwrap(),
+            triangles: Tensor::from_slice(&triangles, &[n - 2, 3], &device).unwrap(),
+            normals: None,
+        };
+        let method = SmoothingMethod::Taubin {
+            lambda: 0.5,
+            mu: -0.53,
+        };
+        let smoothed = mesh_smooth_impl(&client, &mesh, 2, method).unwrap();
+        let got: Vec<f64> = smoothed.vertices.to_vec();
+        // The strip is symmetric around an inner vertex, so it stays at its x.
+        assert!((got[200_000] - 100_000.0).abs() < 1e-6, "{}", got[200_000]);
+    }
+
+    #[test]
+    fn smoothing_refuses_a_triangle_of_unknown_vertices() {
+        let (client, device) = setup();
+        let mesh = Mesh {
+            vertices: Tensor::<CpuRuntime>::from_slice(&[0.0; 6], &[3, 2], &device).unwrap(),
+            triangles: Tensor::from_slice(&[0.0, 1.0, 3.0], &[1, 3], &device).unwrap(),
+            normals: None,
+        };
+        let method = SmoothingMethod::Laplacian { lambda: 0.5 };
+        assert!(mesh_smooth_impl(&client, &mesh, 1, method).is_err());
     }
 
     #[test]
