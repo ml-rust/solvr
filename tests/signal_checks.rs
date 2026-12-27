@@ -170,3 +170,60 @@ fn lomb_scargle_is_finite_at_zero_and_at_half_the_sample_rate() {
     // (sum x cos)^2 / sum cos^2 / 2 = n / 2
     assert!((p[2] - n as f64 / 2.0).abs() < 1e-6, "{p:?}");
 }
+
+#[test]
+fn hilbert_matches_analytic_signal_for_short_lengths() {
+    let c = client();
+    let device = CpuDevice::new();
+    let cases: &[(&[f64], &[f64])] = &[
+        (&[5.0], &[0.0]),
+        (&[1.0, 2.0], &[0.0, 0.0]),
+        (
+            &[1.0, 0.0, 0.0],
+            &[0.0, 3.0_f64.sqrt() / 3.0, -3.0_f64.sqrt() / 3.0],
+        ),
+        (&[1.0, 0.0, 0.0, 0.0], &[0.0, 0.5, 0.0, -0.5]),
+    ];
+
+    for &(input, expected_im) in cases {
+        let n = input.len();
+        let x64 = Tensor::<CpuRuntime>::from_slice(input, &[n], &device).unwrap();
+        let h64 = c.hilbert(&x64).unwrap();
+        let re64: Vec<f64> = h64.real.to_vec();
+        let im64: Vec<f64> = h64.imag.to_vec();
+        for i in 0..n {
+            assert!(
+                (re64[i] - input[i]).abs() < 1e-12,
+                "f64 n={n} re[{i}]: got {}, want {}",
+                re64[i],
+                input[i]
+            );
+            assert!(
+                (im64[i] - expected_im[i]).abs() < 1e-12,
+                "f64 n={n} im[{i}]: got {}, want {}",
+                im64[i],
+                expected_im[i]
+            );
+        }
+
+        let input_f32: Vec<f32> = input.iter().map(|&v| v as f32).collect();
+        let x32 = Tensor::<CpuRuntime>::from_slice(&input_f32, &[n], &device).unwrap();
+        let h32 = c.hilbert(&x32).unwrap();
+        let re32: Vec<f32> = h32.real.to_vec();
+        let im32: Vec<f32> = h32.imag.to_vec();
+        for i in 0..n {
+            assert!(
+                (re32[i] - input_f32[i]).abs() < 1e-5,
+                "f32 n={n} re[{i}]: got {}, want {}",
+                re32[i],
+                input_f32[i]
+            );
+            assert!(
+                (im32[i] - expected_im[i] as f32).abs() < 1e-5,
+                "f32 n={n} im[{i}]: got {}, want {}",
+                im32[i],
+                expected_im[i]
+            );
+        }
+    }
+}
