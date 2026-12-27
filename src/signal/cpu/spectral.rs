@@ -371,15 +371,16 @@ mod tests {
         let result_density = client.periodogram(&x, params_density).unwrap();
         let result_spectrum = client.periodogram(&x, params_spectrum).unwrap();
 
-        // Spectrum scaling should be fs times larger than density scaling
+        // Density divides by fs * sum(w^2), spectrum by sum(w)^2. A Hann window
+        // sums to n / 2 and its squares to 3 n / 8.
+        let expected = fs * 1.5 / n as f64;
         let psd_d: Vec<f64> = result_density.psd.to_vec();
         let psd_s: Vec<f64> = result_spectrum.psd.to_vec();
 
         let ratio = psd_s[10] / psd_d[10]; // Pick a non-edge bin
         assert!(
-            (ratio - fs).abs() < 1.0,
-            "Spectrum should be fs times density, got ratio {}",
-            ratio
+            (ratio - expected).abs() < 1e-9,
+            "Spectrum over density should be {expected}, got {ratio}"
         );
     }
 }

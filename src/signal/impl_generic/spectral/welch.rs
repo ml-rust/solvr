@@ -113,7 +113,11 @@ where
     // Apply scaling
     let scale = match params.scaling {
         PsdScaling::Density => 1.0 / (params.fs * win_sum_sq),
-        PsdScaling::Spectrum => 1.0 / win_sum_sq,
+        PsdScaling::Spectrum => {
+            // A sine's peak reads its power, whatever the window.
+            let win_sum: f64 = client.sum(&window, &[0], false)?.item()?;
+            1.0 / (win_sum * win_sum)
+        }
     };
 
     let psd_scaled = client.mul_scalar(&psd_avg, scale)?;

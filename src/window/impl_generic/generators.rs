@@ -79,27 +79,18 @@ pub fn generate_kaiser_f64(size: usize, beta: f64) -> Vec<f64> {
 
 /// Modified Bessel function of the first kind, order 0.
 ///
-/// Uses the polynomial approximation from Abramowitz & Stegun.
+/// Sums its power series. Every term is positive, so nothing cancels and the
+/// result is accurate to rounding. Above about 713 it overflows to infinity.
 pub fn bessel_i0(x: f64) -> f64 {
-    let ax = x.abs();
-    if ax < 3.75 {
-        let t = (x / 3.75).powi(2);
-        1.0 + t
-            * (3.5156229
-                + t * (3.0899424
-                    + t * (1.2067492 + t * (0.2659732 + t * (0.0360768 + t * 0.0045813)))))
-    } else {
-        let t = 3.75 / ax;
-        let exp_ax = ax.exp();
-        (exp_ax / ax.sqrt())
-            * (0.39894228
-                + t * (0.01328592
-                    + t * (0.00225319
-                        + t * (-0.00157565
-                            + t * (0.00916281
-                                + t * (-0.02057706
-                                    + t * (0.02635537 + t * (-0.01647633 + t * 0.00392377))))))))
+    let square = 0.25 * x * x;
+    let (mut term, mut sum) = (1.0, 1.0);
+    let mut k = 1.0;
+    while term > 1e-17 * sum && sum < f64::INFINITY {
+        term *= square / (k * k);
+        sum += term;
+        k += 1.0;
     }
+    sum
 }
 
 #[cfg(test)]

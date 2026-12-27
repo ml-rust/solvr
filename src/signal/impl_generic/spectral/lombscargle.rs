@@ -68,6 +68,7 @@ where
     // ops within each frequency computation.
     let freqs_data: Vec<f64> = host_vec(freqs)?;
     let mut power_vec = Vec::with_capacity(n_freqs);
+    let least_squares = n_samples as f64 * if dtype == DType::F64 { 1e-20 } else { 1e-9 };
 
     for &freq in &freqs_data {
         let omega = 2.0 * PI * freq;
@@ -85,10 +86,9 @@ where
         let cos_sum = client.sum(&cos_2wt, &[0], false)?;
         let sin_val: f64 = sin_sum.item()?;
         let cos_val: f64 = cos_sum.item()?;
-        let tau = sin_val.atan2(cos_val) / (2.0 * omega);
 
         // Compute omega*(t - tau) = omega*t - omega*tau
-        let omega_tau = omega * tau;
+        let omega_tau = sin_val.atan2(cos_val) / 2.0;
         let arg = client.add_scalar(&omega_t, -omega_tau)?;
 
         // Compute cos(arg) and sin(arg)
@@ -111,12 +111,16 @@ where
         let cos2_val: f64 = cos2_sum_tensor.item()?;
         let sin2_val: f64 = sin2_sum_tensor.item()?;
 
-        // Compute power
-        let p = if cos2_val.abs() < 1e-30 || sin2_val.abs() < 1e-30 {
-            0.0
-        } else {
-            0.5 * (cos_sum_val * cos_sum_val / cos2_val + sin_sum_val * sin_sum_val / sin2_val)
+        // At frequency 0, or half the rate of evenly spaced samples, one of the
+        // two waves is zero at every sample and its share is rounding error.
+        let share = |sum: f64, squares: f64| {
+            if squares > least_squares {
+                sum * sum / squares
+            } else {
+                0.0
+            }
         };
+        let p = 0.5 * (share(cos_sum_val, cos2_val) + share(sin_sum_val, sin2_val));
 
         // Normalize if requested
         let p = if normalize && x_var > 1e-30 {
