@@ -267,11 +267,6 @@ fn faddeev_leverrier(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     // Store all M_k matrices (n matrices of size n x n)
     let mut all_m = vec![0.0; n * n * n];
 
-    // M_0 = I
-    for i in 0..n {
-        all_m[i * n + i] = 1.0;
-    }
-
     let mut m = vec![0.0; n * n];
     for i in 0..n {
         m[i * n + i] = 1.0;
@@ -298,10 +293,8 @@ fn faddeev_leverrier(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
         }
 
         // Store m (which is M_{k-1} before update) as coefficient for s^{n-k}
-        if k < n {
-            let idx = (n - k) * n * n;
-            all_m[idx..idx + n * n].copy_from_slice(&m);
-        }
+        let idx = (n - k) * n * n;
+        all_m[idx..idx + n * n].copy_from_slice(&m);
 
         m = m_new;
     }

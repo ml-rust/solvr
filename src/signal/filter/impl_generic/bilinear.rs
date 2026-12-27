@@ -95,6 +95,7 @@ where
 
     // Compute gain transformation using tensor operations
     // k_d = k_a * prod(|2*fs - z_i|) / prod(|2*fs - p_i|)
+    // The zeros added at z = -1 leave it unchanged.
     let mut gain = analog.gain;
 
     if n_zeros > 0 {
@@ -128,11 +129,6 @@ where
         let log_mag = client.log(&client.add_scalar(&diff_mag, 1e-30)?)?;
         let sum_log: f64 = client.sum(&log_mag, &[0], false)?.item()?;
         gain /= sum_log.exp();
-    }
-
-    // For each zero added at -1, we divide by 2*fs
-    for _ in 0..extra_zeros {
-        gain /= fs2;
     }
 
     // Make gain real and positive

@@ -242,11 +242,12 @@ impl<R: Runtime<DType = DType>> IirDesignResult<R> {
 /// Normalization type for Bessel filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BesselNorm {
-    /// Normalize for maximally flat group delay at ω=0 (default).
+    /// The phase passes the middle of its range at the cutoff, and the response
+    /// falls off along the same line as a Butterworth filter's (default).
     #[default]
     Phase,
-    /// Normalize for -3dB at cutoff frequency.
+    /// The group delay in the passband is one over the cutoff in rad/s.
     Delay,
-    /// Normalize for magnitude = 1/√2 at cutoff.
+    /// The response is -3 dB at the cutoff.
     Mag,
 }

@@ -6,19 +6,13 @@
 //! 3. Algorithms involve sequential operations (sinc computation, interpolation)
 //! 4. GPU transfer overhead far exceeds computation time
 
-// Allow indexed loops for filter coefficient computation
-#![allow(clippy::needless_range_loop)]
-// Allow manual div_ceil for clarity
-#![allow(clippy::manual_div_ceil)]
-
 use crate::common::host_vec;
 use crate::signal::filter::traits::fir_design::{FirDesignAlgorithms, FirWindow};
 use crate::signal::filter::types::FilterType;
-use crate::window::WindowFunctions;
-use numr::algorithm::fft::FftAlgorithms;
-use numr::dtype::DType;
+use crate::window::generate_kaiser_f64;
+use numr::algorithm::fft::{FftAlgorithms, FftNormalization};
+use numr::dtype::Complex128;
 use numr::error::{Error, Result};
-use numr::ops::{BinaryOps, ComplexOps, ScalarOps, UnaryOps};
 use numr::runtime::cpu::{CpuClient, CpuDevice, CpuRuntime};
 use numr::tensor::Tensor;
 use std::f64::consts::PI;
@@ -33,7 +27,7 @@ impl FirDesignAlgorithms<CpuRuntime> for CpuClient {
         scale: bool,
         device: &CpuDevice,
     ) -> Result<Tensor<CpuRuntime>> {
-        firwin_cpu(self, numtaps, cutoff, filter_type, window, scale, device)
+        firwin_cpu(numtaps, cutoff, filter_type, window, scale, device)
     }
 
     fn firwin2(
@@ -59,7 +53,6 @@ impl FirDesignAlgorithms<CpuRuntime> for CpuClient {
 
 /// Design FIR filter using windowed sinc method (CPU-only).
 fn firwin_cpu(
-    client: &CpuClient,
     numtaps: usize,
     cutoff: &[f64],
     filter_type: FilterType,
@@ -76,86 +69,61 @@ fn firwin_cpu(
 
     validate_fir_cutoff(cutoff, filter_type)?;
 
-    let dtype = DType::F64;
+    // The bands to pass, 1 being Nyquist.
+    let bands: Vec<(f64, f64)> = match filter_type {
+        FilterType::Lowpass => vec![(0.0, cutoff[0])],
+        FilterType::Highpass => vec![(cutoff[0], 1.0)],
+        FilterType::Bandpass => vec![(cutoff[0], cutoff[1])],
+        FilterType::Bandstop => vec![(0.0, cutoff[0]), (cutoff[1], 1.0)],
+    };
+    if numtaps.is_multiple_of(2) && bands.iter().any(|b| b.1 == 1.0) {
+        return Err(Error::InvalidArgument {
+            arg: "numtaps",
+            reason: format!(
+                "{filter_type:?} needs an odd number of taps, got {numtaps}: an even length has a zero at Nyquist"
+            ),
+        });
+    }
+
+    // sin(pi f m) / (pi m): an ideal lowpass filter up to `f`.
+    let ideal = |f: f64, m: f64| {
+        if m == 0.0 {
+            f
+        } else {
+            (PI * f * m).sin() / (PI * m)
+        }
+    };
     let alpha = (numtaps - 1) as f64 / 2.0;
+    let win = window_values(numtaps, &window)?;
+    let mut h: Vec<f64> = (0..numtaps)
+        .zip(&win)
+        .map(|(i, w)| {
+            let m = i as f64 - alpha;
+            w * bands
+                .iter()
+                .map(|b| ideal(b.1, m) - ideal(b.0, m))
+                .sum::<f64>()
+        })
+        .collect();
 
-    // Generate time indices centered at alpha
-    let mut h = vec![0.0f64; numtaps];
-
-    match filter_type {
-        FilterType::Lowpass => {
-            let fc = cutoff[0];
-            for (i, hi) in h.iter_mut().enumerate() {
-                let n = i as f64 - alpha;
-                if n.abs() < 1e-10 {
-                    *hi = 2.0 * fc;
-                } else {
-                    *hi = (2.0 * PI * fc * n).sin() / (PI * n);
-                }
-            }
-        }
-        FilterType::Highpass => {
-            let fc = cutoff[0];
-            for (i, hi) in h.iter_mut().enumerate() {
-                let n = i as f64 - alpha;
-                if n.abs() < 1e-10 {
-                    *hi = 1.0 - 2.0 * fc;
-                } else {
-                    *hi = -(2.0 * PI * fc * n).sin() / (PI * n);
-                }
-            }
-            // Spectral inversion for highpass
-            for (i, hi) in h.iter_mut().enumerate() {
-                if (i as f64 - alpha).abs() < 1e-10 {
-                    *hi += 1.0;
-                }
-            }
-        }
-        FilterType::Bandpass => {
-            let fc_low = cutoff[0];
-            let fc_high = cutoff[1];
-            for (i, hi) in h.iter_mut().enumerate() {
-                let n = i as f64 - alpha;
-                if n.abs() < 1e-10 {
-                    *hi = 2.0 * (fc_high - fc_low);
-                } else {
-                    *hi = (2.0 * PI * fc_high * n).sin() / (PI * n)
-                        - (2.0 * PI * fc_low * n).sin() / (PI * n);
-                }
-            }
-        }
-        FilterType::Bandstop => {
-            let fc_low = cutoff[0];
-            let fc_high = cutoff[1];
-            for (i, hi) in h.iter_mut().enumerate() {
-                let n = i as f64 - alpha;
-                if n.abs() < 1e-10 {
-                    *hi = 1.0 - 2.0 * (fc_high - fc_low);
-                } else {
-                    *hi = (2.0 * PI * fc_low * n).sin() / (PI * n)
-                        - (2.0 * PI * fc_high * n).sin() / (PI * n);
-                }
-            }
-            // Add impulse for bandstop
-            let center = (numtaps - 1) / 2;
-            h[center] += 1.0;
-        }
-    }
-
-    // Apply window
-    let h_tensor = Tensor::from_slice(&h, &[numtaps], device)?;
-    let win = generate_window(client, numtaps, &window, dtype, device)?;
-    let h_windowed = client.mul(&h_tensor, &win)?;
-
-    // Scale for unity gain
+    // Scale for unity gain at the middle of the passband, or at its end when
+    // it reaches DC or Nyquist.
     if scale {
-        let gain = compute_gain(&h_windowed, cutoff, filter_type)?;
+        let at = match bands[0] {
+            (0.0, _) => 0.0,
+            (_, 1.0) => 1.0,
+            (low, high) => 0.5 * (low + high),
+        };
+        let gain: f64 = (0..numtaps)
+            .zip(&h)
+            .map(|(i, v)| v * (PI * at * (i as f64 - alpha)).cos())
+            .sum();
         if gain.abs() > 1e-10 {
-            return client.mul_scalar(&h_windowed, 1.0 / gain);
+            h.iter_mut().for_each(|v| *v /= gain);
         }
     }
 
-    Ok(h_windowed)
+    Tensor::from_slice(&h, &[numtaps], device)
 }
 
 /// Design FIR filter using frequency sampling method (CPU-only).
@@ -205,116 +173,131 @@ fn firwin2_cpu(
         }
     }
 
-    // irfft requires power-of-2 size
-    let fft_size = numtaps.next_power_of_two();
-    let nfreqs = fft_size / 2 + 1;
-
-    // Interpolate gain to FFT grid
-    let mut interp_gain = vec![0.0f64; nfreqs];
-    for i in 0..nfreqs {
-        let f = i as f64 / fft_size as f64;
-
-        // Linear interpolation
-        let mut g = 0.0;
-        for j in 0..freq.len() - 1 {
-            if f >= freq[j] && f <= freq[j + 1] {
-                let t = (f - freq[j]) / (freq[j + 1] - freq[j]);
-                g = gain[j] * (1.0 - t) + gain[j + 1] * t;
-                break;
-            }
+    // The gain at `f`, 1 being Nyquist: linear between the points given.
+    let gain_at = |f: f64| {
+        let next = freq.partition_point(|&x| x < f);
+        if next == 0 {
+            gain[0]
+        } else if next == freq.len() {
+            gain[next - 1]
+        } else {
+            let t = (f - freq[next - 1]) / (freq[next] - freq[next - 1]);
+            gain[next - 1] * (1.0 - t) + gain[next] * t
         }
-        if f <= freq[0] {
-            g = gain[0];
-        } else if f >= freq[freq.len() - 1] {
-            g = gain[gain.len() - 1];
-        }
-
-        interp_gain[i] = g;
-    }
-
-    // Build frequency response
-    let mut freq_resp_re = Vec::with_capacity(nfreqs);
-    let mut freq_resp_im = Vec::with_capacity(nfreqs);
-
-    if antisymmetric {
-        for i in 0..nfreqs {
-            freq_resp_re.push(0.0);
-            freq_resp_im.push(interp_gain[i]);
-        }
-    } else {
-        for i in 0..nfreqs {
-            freq_resp_re.push(interp_gain[i]);
-            freq_resp_im.push(0.0);
-        }
-    }
-
-    // Apply linear phase
-    let alpha = (numtaps - 1) as f64 / 2.0;
-    for i in 0..nfreqs {
-        let omega = PI * i as f64 / (fft_size as f64 / 2.0);
-        let phase = -omega * alpha;
-        let cos_p = phase.cos();
-        let sin_p = phase.sin();
-        let re = freq_resp_re[i];
-        let im = freq_resp_im[i];
-        freq_resp_re[i] = re * cos_p - im * sin_p;
-        freq_resp_im[i] = re * sin_p + im * cos_p;
-    }
-
-    // Inverse FFT to get impulse response
-    let freq_tensor = create_complex_tensor(&freq_resp_re, &freq_resp_im, device)?;
-    let h_padded = client.irfft(
-        &freq_tensor,
-        Some(fft_size),
-        numr::algorithm::fft::FftNormalization::Backward,
-    )?;
-
-    // Truncate to requested numtaps
-    let h = h_padded.narrow(0, 0, numtaps)?;
-
-    // Apply window
-    let win = generate_window(client, numtaps, &window, DType::F32, device)?;
-    client.mul(&h, &win)
-}
-
-/// Convert linear-phase FIR to minimum-phase (CPU-only).
-fn minimum_phase_cpu(client: &CpuClient, h: &Tensor<CpuRuntime>) -> Result<Tensor<CpuRuntime>> {
-    let n = h.shape()[0];
-    if n == 0 {
+    };
+    // The symmetry forces a zero at DC, at Nyquist or at both.
+    let even = numtaps.is_multiple_of(2);
+    if antisymmetric && gain_at(0.0) != 0.0 {
         return Err(Error::InvalidArgument {
-            arg: "h",
-            reason: "Filter must not be empty".to_string(),
+            arg: "gain",
+            reason: "An antisymmetric filter needs a gain of 0 at frequency 0".to_string(),
+        });
+    }
+    if antisymmetric != even && gain_at(1.0) != 0.0 {
+        return Err(Error::InvalidArgument {
+            arg: "gain",
+            reason: format!(
+                "A{} filter of {numtaps} taps needs a gain of 0 at Nyquist",
+                if antisymmetric {
+                    "n antisymmetric"
+                } else {
+                    " symmetric"
+                }
+            ),
         });
     }
 
-    // Compute FFT
-    let h_fft = client.rfft(h, numr::algorithm::fft::FftNormalization::None)?;
+    // Sampled at least twice as finely as the taps resolve.
+    let nfreqs = numtaps.next_power_of_two() + 1;
+    let alpha = (numtaps - 1) as f64 / 2.0;
+    let response: Vec<Complex128> = (0..nfreqs)
+        .map(|i| {
+            let f = i as f64 / (nfreqs - 1) as f64;
+            // The linear phase of a delay of `alpha` samples.
+            let (sin, cos) = (-PI * f * alpha).sin_cos();
+            let g = gain_at(f);
+            if antisymmetric {
+                Complex128::new(-g * sin, g * cos)
+            } else {
+                Complex128::new(g * cos, g * sin)
+            }
+        })
+        .collect();
+    let response = Tensor::from_slice(&response, &[nfreqs], device)?;
+    let taps = client.irfft(
+        &response,
+        Some(2 * (nfreqs - 1)),
+        FftNormalization::Backward,
+    )?;
+    let win = window_values(numtaps, &window)?;
+    let h: Vec<f64> = host_vec::<f64, _>(&taps)?
+        .iter()
+        .zip(&win)
+        .map(|(v, w)| v * w)
+        .collect();
+    Tensor::from_slice(&h, &[numtaps], device)
+}
 
-    // Get magnitude
-    let re = client.real(&h_fft)?;
-    let im = client.imag(&h_fft)?;
-    let re_sq = client.mul(&re, &re)?;
-    let im_sq = client.mul(&im, &im)?;
-    let mag_sq = client.add(&re_sq, &im_sq)?;
-
-    // Add small epsilon for numerical stability
-    let eps = 1e-10;
-    let mag_sq_safe = client.add_scalar(&mag_sq, eps)?;
-
-    // Log magnitude
-    let log_mag = client.log(&mag_sq_safe)?;
-    let _half_log_mag = client.mul_scalar(&log_mag, 0.5)?;
-
-    // The minimum phase filter has half the length
-    let m = (n + 1) / 2;
-
-    // For now, return a windowed version of the first half
-    // (Complete implementation would use cepstrum method)
-    let h_data: Vec<f64> = host_vec(h)?;
-    let h_min: Vec<f64> = h_data[..m].to_vec();
-
+/// Convert linear-phase FIR to minimum-phase (CPU-only).
+///
+/// The homomorphic method: the magnitude's cepstrum, folded onto its causal
+/// half, belongs to the minimum-phase filter of that magnitude.
+fn minimum_phase_cpu(client: &CpuClient, h: &Tensor<CpuRuntime>) -> Result<Tensor<CpuRuntime>> {
+    if h.ndim() != 1 || h.numel() == 0 {
+        return Err(Error::InvalidArgument {
+            arg: "h",
+            reason: "Filter must be 1-D and not empty".to_string(),
+        });
+    }
     let device = h.device();
-    Tensor::from_slice(&h_min, &[m], device)
+    let taps: Vec<f64> = host_vec(h)?;
+    let n = taps.len();
+    if taps.iter().all(|&v| v == 0.0) || taps.iter().any(|v| !v.is_finite()) {
+        return Err(Error::InvalidArgument {
+            arg: "h",
+            reason: "Filter must hold finite taps, not all zero".to_string(),
+        });
+    }
+
+    // Long enough that the cepstrum's tail wraps around by under 1%.
+    let size = (200 * n).next_power_of_two();
+    let mut padded = taps;
+    padded.resize(size, 0.0);
+    let forward = |x: &[f64]| -> Result<Vec<Complex128>> {
+        let x = Tensor::from_slice(x, &[size], device)?;
+        host_vec(&client.rfft(&x, FftNormalization::Backward)?)
+    };
+    let inverse = |x: &[Complex128]| -> Result<Vec<f64>> {
+        let x = Tensor::from_slice(x, &[x.len()], device)?;
+        host_vec(&client.irfft(&x, Some(size), FftNormalization::Backward)?)
+    };
+
+    let magnitude: Vec<f64> = forward(&padded)?.iter().map(|v| v.re.hypot(v.im)).collect();
+    // A zero on the unit circle has no logarithm.
+    let floor = 1e-7
+        * magnitude
+            .iter()
+            .copied()
+            .filter(|&m| m > 0.0)
+            .fold(f64::INFINITY, f64::min);
+    // Half the logarithm: the square root of the magnitude.
+    let log: Vec<Complex128> = magnitude
+        .iter()
+        .map(|m| Complex128::new(0.5 * (m + floor).ln(), 0.0))
+        .collect();
+    let mut cepstrum = inverse(&log)?;
+    cepstrum[1..size / 2].iter_mut().for_each(|v| *v *= 2.0);
+    cepstrum[size / 2 + 1..].fill(0.0);
+    let response: Vec<Complex128> = forward(&cepstrum)?
+        .iter()
+        .map(|v| {
+            let (sin, cos) = v.im.sin_cos();
+            Complex128::new(v.re.exp() * cos, v.re.exp() * sin)
+        })
+        .collect();
+    let mut short = inverse(&response)?;
+    short.truncate(n.div_ceil(2));
+    Tensor::from_slice(&short, &[short.len()], device)
 }
 
 // ============================================================================
@@ -359,19 +342,28 @@ fn validate_fir_cutoff(cutoff: &[f64], filter_type: FilterType) -> Result<()> {
     Ok(())
 }
 
-fn generate_window(
-    client: &CpuClient,
-    size: usize,
-    window: &FirWindow,
-    dtype: DType,
-    device: &CpuDevice,
-) -> Result<Tensor<CpuRuntime>> {
-    match window {
-        FirWindow::Rectangular => Ok(Tensor::ones(&[size], dtype, device)?),
-        FirWindow::Hann => client.hann_window(size, dtype, device),
-        FirWindow::Hamming => client.hamming_window(size, dtype, device),
-        FirWindow::Blackman => client.blackman_window(size, dtype, device),
-        FirWindow::Kaiser(beta) => client.kaiser_window(size, *beta, dtype, device),
+/// The symmetric window of `size` taps. The windows of
+/// [`WindowFunctions`](crate::window::WindowFunctions) are periodic, for
+/// spectra: over a filter's taps they would break its linear phase.
+fn window_values(size: usize, window: &FirWindow) -> Result<Vec<f64>> {
+    let cosines = |a0: f64, a1: f64, a2: f64| -> Vec<f64> {
+        if size == 1 {
+            return vec![1.0];
+        }
+        (0..size)
+            .map(|i| {
+                // Counted from the nearer end, so both halves match exactly.
+                let x = 2.0 * PI * i.min(size - 1 - i) as f64 / (size - 1) as f64;
+                a0 - a1 * x.cos() + a2 * (2.0 * x).cos()
+            })
+            .collect()
+    };
+    Ok(match window {
+        FirWindow::Rectangular => vec![1.0; size],
+        FirWindow::Hann => cosines(0.5, 0.5, 0.0),
+        FirWindow::Hamming => cosines(0.54, 0.46, 0.0),
+        FirWindow::Blackman => cosines(0.42, 0.5, 0.08),
+        FirWindow::Kaiser(beta) => generate_kaiser_f64(size, *beta),
         FirWindow::Custom(coeffs) => {
             if coeffs.len() != size {
                 return Err(Error::InvalidArgument {
@@ -383,45 +375,9 @@ fn generate_window(
                     ),
                 });
             }
-            Ok(Tensor::from_slice(coeffs, &[size], device)?)
+            coeffs.clone()
         }
-    }
-}
-
-fn compute_gain(h: &Tensor<CpuRuntime>, cutoff: &[f64], filter_type: FilterType) -> Result<f64> {
-    let h_data: Vec<f64> = host_vec(h)?;
-
-    // Compute gain at passband center frequency
-    let freq = match filter_type {
-        FilterType::Lowpass => 0.0,
-        FilterType::Highpass => 1.0,
-        FilterType::Bandpass => (cutoff[0] + cutoff[1]) / 2.0,
-        FilterType::Bandstop => 0.0,
-    };
-
-    // H(ω) = Σ h[n] * e^(-jωn)
-    let omega = PI * freq;
-    let mut re = 0.0;
-    let mut im = 0.0;
-
-    for (i, &coeff) in h_data.iter().enumerate() {
-        let angle = omega * i as f64;
-        re += coeff * angle.cos();
-        im -= coeff * angle.sin();
-    }
-
-    Ok((re * re + im * im).sqrt())
-}
-
-fn create_complex_tensor(re: &[f64], im: &[f64], device: &CpuDevice) -> Result<Tensor<CpuRuntime>> {
-    use numr::dtype::Complex64;
-
-    let n = re.len();
-    let mut data = Vec::with_capacity(n);
-    for i in 0..n {
-        data.push(Complex64::new(re[i] as f32, im[i] as f32));
-    }
-    Tensor::from_slice(&data, &[n], device)
+    })
 }
 
 #[cfg(test)]

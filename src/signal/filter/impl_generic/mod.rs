@@ -9,8 +9,10 @@
 //! - FIR design (firwin, firwin2, minimum_phase): design-time sequential algorithms
 //! - System response (dlsim, state_space): per-sample state updates
 
+mod bessel;
 mod bilinear;
 mod conversions;
+mod elliptic;
 mod fir;
 mod freq_transform;
 mod freqs;

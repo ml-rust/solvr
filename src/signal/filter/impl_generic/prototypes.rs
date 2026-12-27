@@ -13,8 +13,10 @@
 #![allow(clippy::too_many_arguments)]
 use crate::DType;
 
+use super::bessel;
 use super::bilinear::{bilinear_zpk_impl, prewarp};
 use super::conversions::zpk2tf_impl;
+use super::elliptic;
 use super::freq_transform::{lp2bp_zpk_impl, lp2bs_zpk_impl, lp2hp_zpk_impl, lp2lp_zpk_impl};
 use crate::signal::filter::traits::conversions::{FilterConversions, SosPairing};
 use crate::signal::filter::traits::iir_design::{BesselNorm, IirDesignResult};
@@ -150,21 +152,14 @@ where
         poles_im.push(mu.cosh() * theta.cos());
     }
 
-    // Gain to normalize passband
-    let _gain = if n % 2 == 0 {
-        // Even order: gain = 1/sqrt(1 + ε²)
-        1.0 / (1.0 + eps * eps).sqrt()
-    } else {
-        // Odd order: gain = 1
-        1.0
-    };
-
-    // Actually compute gain from poles
-    let mut g = 1.0;
+    let mut gain = 1.0;
     for i in 0..n {
-        g *= (poles_re[i] * poles_re[i] + poles_im[i] * poles_im[i]).sqrt();
+        gain *= (poles_re[i] * poles_re[i] + poles_im[i] * poles_im[i]).sqrt();
     }
-    let gain = g / (1.0 + eps * eps).sqrt();
+    if n % 2 == 0 {
+        // An even order starts at the bottom of its ripple, an odd one at the top.
+        gain /= (1.0 + eps * eps).sqrt();
+    }
 
     Ok(AnalogPrototype::new(
         Tensor::zeros(&[0], numr::dtype::DType::F64, device)?,
@@ -276,7 +271,8 @@ where
         den_prod *= (poles_re[i] * poles_re[i] + poles_im[i] * poles_im[i]).sqrt();
     }
 
-    let gain = den_prod / num_prod / (10.0_f64.powf(rs / 20.0));
+    // Unity gain at DC.
+    let gain = den_prod / num_prod;
 
     Ok(AnalogPrototype::new(
         Tensor::from_slice(&zeros_re, &[zeros_re.len()], device)?,
@@ -344,70 +340,38 @@ where
         });
     }
 
-    let n = order;
-
-    // Passband and stopband deviations
-    let eps_p = (10.0_f64.powf(rp / 10.0) - 1.0).sqrt();
-    let eps_s = (10.0_f64.powf(rs / 10.0) - 1.0).sqrt();
-
-    // Selectivity factor k = eps_p / eps_s
-    let k = eps_p / eps_s;
-
-    // This is a simplified elliptic implementation
-    // For a complete implementation, we'd need elliptic integrals
-    // For now, approximate with Chebyshev-like poles plus zeros
-
-    // Approximate the elliptic filter using the relationship:
-    // Elliptic ≈ Chebyshev I with zeros added
-
-    let mut poles_re = Vec::with_capacity(n);
-    let mut poles_im = Vec::with_capacity(n);
-    let mut zeros_re = Vec::new();
-    let mut zeros_im = Vec::new();
-
-    // Use Chebyshev I poles as starting point
-    let mu = (1.0 / eps_p).asinh() / n as f64;
-
-    for i in 0..n {
-        let theta = PI * (2 * i + 1) as f64 / (2 * n) as f64;
-        poles_re.push(-mu.sinh() * theta.sin());
-        poles_im.push(mu.cosh() * theta.cos());
+    if order > 1 && rs <= rp {
+        return Err(Error::InvalidArgument {
+            arg: "rs",
+            reason: format!(
+                "Stopband attenuation ({rs} dB) must be greater than the passband ripple ({rp} dB)"
+            ),
+        });
     }
 
-    // Add zeros on the imaginary axis
-    // For elliptic, zeros are at positions determined by elliptic functions
-    // Simplified: place zeros based on k
-    let num_zeros = n / 2;
-    for i in 0..num_zeros {
-        let theta = PI * (2 * i + 1) as f64 / (2 * n) as f64;
-        let z_im = 1.0 / (k * theta.sin());
-        zeros_re.push(0.0);
-        zeros_im.push(z_im);
-        zeros_re.push(0.0);
-        zeros_im.push(-z_im);
-    }
+    let elliptic::Zpk { zeros, poles, gain } = elliptic::prototype(order, rp, rs);
+    prototype_from_points(&zeros, &poles, gain, device)
+}
 
-    // Compute gain
-    let mut gain = 1.0;
-    for i in 0..n {
-        gain *= (poles_re[i] * poles_re[i] + poles_im[i] * poles_im[i]).sqrt();
-    }
-    for i in 0..zeros_re.len() {
-        let z_mag = (zeros_re[i] * zeros_re[i] + zeros_im[i] * zeros_im[i]).sqrt();
-        if z_mag > 1e-10 {
-            gain /= z_mag;
-        }
-    }
-
-    if n % 2 == 0 {
-        gain /= (1.0 + eps_p * eps_p).sqrt();
-    }
-
+/// Stores `(real, imaginary)` zeros and poles as a prototype.
+fn prototype_from_points<R>(
+    zeros: &[(f64, f64)],
+    poles: &[(f64, f64)],
+    gain: f64,
+    device: &R::Device,
+) -> Result<AnalogPrototype<R>>
+where
+    R: Runtime<DType = DType>,
+{
+    let part = |points: &[(f64, f64)], pick: fn(&(f64, f64)) -> f64| {
+        let values: Vec<f64> = points.iter().map(pick).collect();
+        Tensor::from_slice(&values, &[values.len()], device)
+    };
     Ok(AnalogPrototype::new(
-        Tensor::from_slice(&zeros_re, &[zeros_re.len()], device)?,
-        Tensor::from_slice(&zeros_im, &[zeros_im.len()], device)?,
-        Tensor::from_slice(&poles_re, &[n], device)?,
-        Tensor::from_slice(&poles_im, &[n], device)?,
+        part(zeros, |z| z.0)?,
+        part(zeros, |z| z.1)?,
+        part(poles, |p| p.0)?,
+        part(poles, |p| p.1)?,
         gain,
     ))
 }
@@ -461,92 +425,16 @@ where
         });
     }
 
-    // Bessel polynomial roots (pre-computed for common orders)
-    // These are the poles of the normalized Bessel filter
-    let poles = match order {
-        1 => vec![(-1.0, 0.0)],
-        2 => vec![(-1.1016, 0.6368), (-1.1016, -0.6368)],
-        3 => vec![(-1.0509, 0.9991), (-1.0509, -0.9991), (-1.3226, 0.0)],
-        4 => vec![
-            (-0.9952, 1.2571),
-            (-0.9952, -1.2571),
-            (-1.3700, 0.4102),
-            (-1.3700, -0.4102),
-        ],
-        5 => vec![
-            (-0.9576, 1.4711),
-            (-0.9576, -1.4711),
-            (-1.3808, 0.7179),
-            (-1.3808, -0.7179),
-            (-1.5023, 0.0),
-        ],
-        6 => vec![
-            (-0.9306, 1.6618),
-            (-0.9306, -1.6618),
-            (-1.3818, 0.9714),
-            (-1.3818, -0.9714),
-            (-1.5714, 0.3213),
-            (-1.5714, -0.3213),
-        ],
-        7 => vec![
-            (-0.9098, 1.8364),
-            (-0.9098, -1.8364),
-            (-1.3789, 1.1915),
-            (-1.3789, -1.1915),
-            (-1.6120, 0.5896),
-            (-1.6120, -0.5896),
-            (-1.6843, 0.0),
-        ],
-        8 => vec![
-            (-0.8928, 1.9983),
-            (-0.8928, -1.9983),
-            (-1.3738, 1.3884),
-            (-1.3738, -1.3884),
-            (-1.6369, 0.8227),
-            (-1.6369, -0.8227),
-            (-1.7574, 0.2728),
-            (-1.7574, -0.2728),
-        ],
-        _ => {
-            // For higher orders, compute using recursion
-            compute_bessel_poles(order)
-        }
-    };
-
-    let n = poles.len();
-    let poles_re: Vec<f64> = poles.iter().map(|(re, _)| *re).collect();
-    let poles_im: Vec<f64> = poles.iter().map(|(_, im)| *im).collect();
-
-    // Normalization
-    let scale = match norm {
-        BesselNorm::Phase => 1.0,
-        BesselNorm::Delay => {
-            // Scale for -3dB at ω=1
-            bessel_norm_delay(order)
-        }
-        BesselNorm::Mag => {
-            // Scale for |H(jω)|² = 1/2 at ω=1
-            bessel_norm_mag(order)
-        }
-    };
-
-    let scaled_poles_re: Vec<f64> = poles_re.iter().map(|&x| x * scale).collect();
-    let scaled_poles_im: Vec<f64> = poles_im.iter().map(|&x| x * scale).collect();
-
-    // Compute gain
-    let mut gain = 1.0;
-    for i in 0..n {
-        gain *= (scaled_poles_re[i] * scaled_poles_re[i] + scaled_poles_im[i] * scaled_poles_im[i])
-            .sqrt();
+    if order > bessel::MAX_ORDER {
+        return Err(Error::InvalidArgument {
+            arg: "order",
+            reason: format!("Bessel filter order must be at most {}", bessel::MAX_ORDER),
+        });
     }
 
-    Ok(AnalogPrototype::new(
-        Tensor::zeros(&[0], numr::dtype::DType::F64, device)?,
-        Tensor::zeros(&[0], numr::dtype::DType::F64, device)?,
-        Tensor::from_slice(&scaled_poles_re, &[n], device)?,
-        Tensor::from_slice(&scaled_poles_im, &[n], device)?,
-        gain,
-    ))
+    let poles = bessel::poles(order, norm);
+    let gain = poles.iter().map(|p| p.0.hypot(p.1)).product();
+    prototype_from_points(&[], &poles, gain, device)
 }
 
 // ============================================================================
@@ -615,8 +503,9 @@ where
             Ok(IirDesignResult::Ba(tf))
         }
         FilterOutput::Sos => {
-            let tf = zpk2tf_impl(client, &digital)?;
-            let sos = client.tf2sos(&tf, Some(SosPairing::Nearest))?;
+            // Straight from the poles: a transfer function's coefficients
+            // lose the poles of a high order.
+            let sos = client.zpk2sos(&digital, Some(SosPairing::Nearest))?;
             Ok(IirDesignResult::Sos(sos))
         }
     }
@@ -670,53 +559,4 @@ fn validate_wn(wn: &[f64], filter_type: FilterType) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Compute Bessel polynomial roots for higher orders.
-fn compute_bessel_poles(order: usize) -> Vec<(f64, f64)> {
-    // Use recursion formula for Bessel polynomials
-    // B_n(s) = (2n-1) * B_{n-1}(s) + s^2 * B_{n-2}(s)
-    // Then find roots numerically
-
-    // For simplicity, use asymptotic approximation
-    let mut poles = Vec::with_capacity(order);
-
-    for k in 0..order {
-        let theta = PI * (2 * k + 1) as f64 / (2 * order) as f64;
-        // Approximate pole positions
-        let r = 1.0 + 0.5 / order as f64;
-        poles.push((-r * theta.sin(), r * theta.cos()));
-    }
-
-    poles
-}
-
-fn bessel_norm_delay(order: usize) -> f64 {
-    // Normalization factors for -3dB at ω=1
-    match order {
-        1 => 1.0,
-        2 => 1.3617,
-        3 => 1.7557,
-        4 => 2.1139,
-        5 => 2.4274,
-        6 => 2.7034,
-        7 => 2.9517,
-        8 => 3.1796,
-        _ => (order as f64).sqrt() * 1.05,
-    }
-}
-
-fn bessel_norm_mag(order: usize) -> f64 {
-    // Normalization for magnitude
-    match order {
-        1 => 1.0,
-        2 => 1.2736,
-        3 => 1.4524,
-        4 => 1.6060,
-        5 => 1.7426,
-        6 => 1.8672,
-        7 => 1.9824,
-        8 => 2.0898,
-        _ => (order as f64).powf(0.45),
-    }
 }

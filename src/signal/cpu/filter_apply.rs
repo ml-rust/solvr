@@ -79,6 +79,97 @@ impl FilterApplicationAlgorithms<CpuRuntime> for CpuClient {
 // Implementation Functions (CPU-only, not generic)
 // ============================================================================
 
+/// `b` and `a` divided by `a[0]` and padded with zeros to one length.
+fn normalized(b: &Tensor<CpuRuntime>, a: &Tensor<CpuRuntime>) -> Result<(Vec<f64>, Vec<f64>)> {
+    let len = len_1d(b, "b")?.max(len_1d(a, "a")?);
+    let mut b: Vec<f64> = host_vec(b)?;
+    let mut a: Vec<f64> = host_vec(a)?;
+    let a0 = a[0];
+    if a0.abs() < 1e-30 {
+        return Err(Error::InvalidArgument {
+            arg: "a",
+            reason: "Leading denominator coefficient cannot be zero".to_string(),
+        });
+    }
+    for coefficients in [&mut b, &mut a] {
+        coefficients.iter_mut().for_each(|c| *c /= a0);
+        coefficients.resize(len, 0.0);
+    }
+    Ok((b, a))
+}
+
+/// Direct Form II Transposed over `x` in place, from and to the state `z`.
+fn run(b: &[f64], a: &[f64], x: &mut [f64], z: &mut [f64]) {
+    let last = z.len();
+    for v in x {
+        let xn = *v;
+        let yn = b[0] * xn + z.first().copied().unwrap_or(0.0);
+        *v = yn;
+        for i in 0..last {
+            let next = if i + 1 < last { z[i + 1] } else { 0.0 };
+            z[i] = b[i + 1] * xn - a[i + 1] * yn + next;
+        }
+    }
+}
+
+/// The state in which a filter has settled on an input of ones, and its output
+/// there. A filter that never settles, with a pole at 1, starts from rest.
+fn settled(b: &[f64], a: &[f64]) -> (Vec<f64>, f64) {
+    let denominator: f64 = a.iter().sum();
+    let gain = b.iter().sum::<f64>() / denominator;
+    let size: f64 = a.iter().map(|c| c.abs()).sum();
+    if denominator.abs() <= 1e-14 * size {
+        return (vec![0.0; b.len() - 1], 0.0);
+    }
+    let mut z = vec![0.0; b.len() - 1];
+    let mut sum = 0.0;
+    for i in (0..z.len()).rev() {
+        sum += b[i + 1] - a[i + 1] * gain;
+        z[i] = sum;
+    }
+    (z, gain)
+}
+
+/// Filters `x` forward and backward, with its ends extended by `padlen`
+/// samples. `filter` runs from a state settled on the first sample.
+fn forward_backward(
+    x: &Tensor<CpuRuntime>,
+    padtype: PadType,
+    padlen: usize,
+    filter: impl Fn(&mut [f64]),
+) -> Result<Tensor<CpuRuntime>> {
+    let n = len_1d(x, "x")?;
+    let x_data: Vec<f64> = host_vec(x)?;
+    let padlen = if padtype == PadType::None { 0 } else { padlen };
+    if n <= padlen {
+        return Err(Error::InvalidArgument {
+            arg: "x",
+            reason: format!("Input must be longer than padlen ({})", padlen),
+        });
+    }
+
+    // The value `i` samples beyond the end `edge`, given the one `i` before it.
+    let beyond = |edge: f64, inner: f64| match padtype {
+        PadType::Odd => 2.0 * edge - inner,
+        PadType::Even => inner,
+        PadType::Constant | PadType::None => edge,
+    };
+    let last = n - 1;
+    let mut y: Vec<f64> = (1..=padlen)
+        .rev()
+        .map(|i| beyond(x_data[0], x_data[i]))
+        .chain(x_data.iter().copied())
+        .chain((1..=padlen).map(|i| beyond(x_data[last], x_data[last - i])))
+        .collect();
+
+    filter(&mut y);
+    y.reverse();
+    filter(&mut y);
+    y.reverse();
+
+    Tensor::from_slice(&y[padlen..padlen + n], &[n], x.device())
+}
+
 /// Apply IIR/FIR filter using Direct Form II transposed.
 fn lfilter_impl(
     b: &Tensor<CpuRuntime>,
@@ -86,96 +177,39 @@ fn lfilter_impl(
     x: &Tensor<CpuRuntime>,
     zi: Option<&Tensor<CpuRuntime>>,
 ) -> Result<LfilterResult<CpuRuntime>> {
-    // Validate inputs
-    if b.ndim() != 1 || a.ndim() != 1 {
-        return Err(Error::InvalidArgument {
-            arg: "b/a",
-            reason: "Filter coefficients must be 1D".to_string(),
-        });
-    }
-
-    let nb = b.shape()[0];
-    let na = a.shape()[0];
-    let nfilt = nb.max(na);
-
-    if nb == 0 || na == 0 {
-        return Err(Error::InvalidArgument {
-            arg: "b/a",
-            reason: "Filter coefficients cannot be empty".to_string(),
-        });
-    }
-
-    // Get coefficient data (CPU memory only - no transfer)
-    let b_data: Vec<f64> = host_vec(b)?;
-    let a_data: Vec<f64> = host_vec(a)?;
-
-    // Normalize by a[0]
-    let a0 = a_data[0];
-    if a0.abs() < 1e-30 {
-        return Err(Error::InvalidArgument {
-            arg: "a",
-            reason: "Leading denominator coefficient cannot be zero".to_string(),
-        });
-    }
-
-    let b_norm: Vec<f64> = b_data.iter().map(|&x| x / a0).collect();
-    let a_norm: Vec<f64> = a_data.iter().map(|&x| x / a0).collect();
-
-    // Pad coefficients to same length
-    let mut b_pad = vec![0.0; nfilt];
-    let mut a_pad = vec![0.0; nfilt];
-    b_pad[..nb].copy_from_slice(&b_norm);
-    a_pad[..na].copy_from_slice(&a_norm);
-
-    // Get input data (CPU memory only - no transfer)
-    let x_data: Vec<f64> = host_vec(x)?;
-    let n_samples = x_data.len();
-
-    // Initialize state
-    let state_len = nfilt - 1;
-    let mut z = if let Some(zi_tensor) = zi {
-        let zi_data: Vec<f64> = host_vec(zi_tensor)?;
-        if zi_data.len() != state_len {
-            return Err(Error::InvalidArgument {
-                arg: "zi",
-                reason: format!("Initial state must have length {}", state_len),
-            });
-        }
-        zi_data
-    } else {
-        vec![0.0; state_len]
+    let (b, a) = normalized(b, a)?;
+    let state_len = b.len() - 1;
+    let mut z = match zi {
+        Some(zi) => host_vec(zi)?,
+        None => vec![0.0; state_len],
     };
-
-    // Apply filter using Direct Form II Transposed (sequential by necessity)
-    let mut y = Vec::with_capacity(n_samples);
-
-    for &xn in &x_data {
-        // Output: y[n] = b[0]*x[n] + z[0]
-        let yn = b_pad[0] * xn + if state_len > 0 { z[0] } else { 0.0 };
-        y.push(yn);
-
-        // Update state
-        for i in 0..state_len {
-            let b_term = if i + 1 < nfilt {
-                b_pad[i + 1] * xn
-            } else {
-                0.0
-            };
-            let a_term = if i + 1 < nfilt {
-                a_pad[i + 1] * yn
-            } else {
-                0.0
-            };
-            let z_term = if i + 1 < state_len { z[i + 1] } else { 0.0 };
-            z[i] = b_term - a_term + z_term;
-        }
+    if z.len() != state_len {
+        return Err(Error::InvalidArgument {
+            arg: "zi",
+            reason: format!("Initial state must have length {}", state_len),
+        });
     }
+
+    check_1d(x)?;
+    let mut y: Vec<f64> = host_vec(x)?;
+    run(&b, &a, &mut y, &mut z);
 
     let device = x.device();
     Ok(LfilterResult {
-        y: Tensor::from_slice(&y, &[n_samples], device)?,
+        y: Tensor::from_slice(&y, &[y.len()], device)?,
         zf: Tensor::from_slice(&z, &[state_len], device)?,
     })
+}
+
+/// Refuses a signal of more dimensions, whose rows would run into each other.
+fn check_1d(x: &Tensor<CpuRuntime>) -> Result<()> {
+    if x.ndim() != 1 {
+        return Err(Error::InvalidArgument {
+            arg: "x",
+            reason: format!("Input must be 1D, got shape {:?}", x.shape()),
+        });
+    }
+    Ok(())
 }
 
 /// Zero-phase digital filtering (forward-backward).
@@ -186,87 +220,32 @@ fn filtfilt_impl(
     padtype: Option<PadType>,
     padlen: Option<usize>,
 ) -> Result<Tensor<CpuRuntime>> {
-    let padtype = padtype.unwrap_or_default();
-    let nb = len_1d(b, "b")?;
-    let na = len_1d(a, "a")?;
-    let padlen = padlen.unwrap_or(3 * nb.max(na));
+    let (b, a) = normalized(b, a)?;
+    let padlen = padlen.unwrap_or(3 * b.len());
+    let (zi, _) = settled(&b, &a);
+    forward_backward(x, padtype.unwrap_or_default(), padlen, |y| {
+        let first = y[0];
+        let mut z: Vec<f64> = zi.iter().map(|v| v * first).collect();
+        run(&b, &a, y, &mut z);
+    })
+}
 
-    let x_data: Vec<f64> = host_vec(x)?;
-    let n = x_data.len();
-
-    if n <= padlen {
-        return Err(Error::InvalidArgument {
-            arg: "x",
-            reason: format!("Input must be longer than padlen ({})", padlen),
-        });
-    }
-
-    // Pad the signal
-    let padded = match padtype {
-        PadType::None => x_data.clone(),
-        PadType::Odd => {
-            let mut result = Vec::with_capacity(n + 2 * padlen);
-            for i in (1..=padlen).rev() {
-                result.push(2.0 * x_data[0] - x_data[i]);
+/// The sections' numerators and denominators, each divided by its `a0`.
+fn normalized_sections(sos: &SosFilter<CpuRuntime>) -> Result<Vec<([f64; 3], [f64; 3])>> {
+    let data: Vec<f64> = host_vec(&sos.sections)?;
+    let (sections, _) = data.as_chunks::<6>();
+    sections
+        .iter()
+        .map(|&[b0, b1, b2, a0, a1, a2]| {
+            if a0.abs() < 1e-30 {
+                return Err(Error::InvalidArgument {
+                    arg: "sos",
+                    reason: "A section's a0 cannot be zero".to_string(),
+                });
             }
-            result.extend_from_slice(&x_data);
-            for i in 1..=padlen {
-                result.push(2.0 * x_data[n - 1] - x_data[n - 1 - i]);
-            }
-            result
-        }
-        PadType::Even => {
-            let mut result = Vec::with_capacity(n + 2 * padlen);
-            for i in (1..=padlen).rev() {
-                result.push(x_data[i]);
-            }
-            result.extend_from_slice(&x_data);
-            for i in 1..=padlen {
-                result.push(x_data[n - 1 - i]);
-            }
-            result
-        }
-        PadType::Constant => {
-            let mut result = Vec::with_capacity(n + 2 * padlen);
-            for _ in 0..padlen {
-                result.push(x_data[0]);
-            }
-            result.extend_from_slice(&x_data);
-            for _ in 0..padlen {
-                result.push(x_data[n - 1]);
-            }
-            result
-        }
-    };
-
-    let device = x.device();
-    let x_padded = Tensor::from_slice(&padded, &[padded.len()], device)?;
-
-    // Forward filter
-    let forward = lfilter_impl(b, a, &x_padded, None)?;
-
-    // Reverse
-    let y1: Vec<f64> = host_vec(&forward.y)?;
-    let y1_rev: Vec<f64> = y1.into_iter().rev().collect();
-    let y1_rev_tensor = Tensor::from_slice(&y1_rev, &[y1_rev.len()], device)?;
-
-    // Backward filter
-    let backward = lfilter_impl(b, a, &y1_rev_tensor, None)?;
-
-    // Reverse again
-    let y2: Vec<f64> = host_vec(&backward.y)?;
-    let y2_rev: Vec<f64> = y2.into_iter().rev().collect();
-
-    // Remove padding
-    let start = if padtype == PadType::None { 0 } else { padlen };
-    let end = if padtype == PadType::None {
-        n
-    } else {
-        padlen + n
-    };
-
-    let output: Vec<f64> = y2_rev[start..end].to_vec();
-    Tensor::from_slice(&output, &[n], device)
+            Ok(([b0 / a0, b1 / a0, b2 / a0], [1.0, a1 / a0, a2 / a0]))
+        })
+        .collect()
 }
 
 /// Apply filter in second-order sections form.
@@ -275,80 +254,36 @@ fn sosfilt_impl(
     x: &Tensor<CpuRuntime>,
     zi: Option<&Tensor<CpuRuntime>>,
 ) -> Result<SosfiltResult<CpuRuntime>> {
-    let n_sections = sos.num_sections();
+    check_1d(x)?;
+    let sections = normalized_sections(sos)?;
     let device = x.device();
 
-    if n_sections == 0 {
+    if sections.is_empty() {
         return Ok(SosfiltResult {
             y: x.clone(),
             zf: Tensor::zeros(&[0, 2], x.dtype(), device)?,
         });
     }
 
-    // Get SOS coefficients
-    let sos_data: Vec<f64> = host_vec(&sos.sections)?;
-
-    // Get input data
-    let x_data: Vec<f64> = host_vec(x)?;
-    let n_samples = x_data.len();
-
-    // Initialize state [n_sections, 2]
-    let mut z: Vec<Vec<f64>> = if let Some(zi_tensor) = zi {
-        let zi_data: Vec<f64> = host_vec(zi_tensor)?;
-        if zi_data.len() != n_sections * 2 {
-            return Err(Error::InvalidArgument {
-                arg: "zi",
-                reason: format!("Initial state must have shape [{}, 2]", n_sections),
-            });
-        }
-        (0..n_sections)
-            .map(|i| vec![zi_data[i * 2], zi_data[i * 2 + 1]])
-            .collect()
-    } else {
-        vec![vec![0.0, 0.0]; n_sections]
+    let mut z: Vec<f64> = match zi {
+        Some(zi) => host_vec(zi)?,
+        None => vec![0.0; 2 * sections.len()],
     };
-
-    // Process signal through each section (sequential by necessity)
-    let mut y = x_data.clone();
-
-    for (section_idx, z_sec) in z.iter_mut().enumerate() {
-        let offset = section_idx * 6;
-        let b0 = sos_data[offset];
-        let b1 = sos_data[offset + 1];
-        let b2 = sos_data[offset + 2];
-        let a0 = sos_data[offset + 3];
-        let a1 = sos_data[offset + 4];
-        let a2 = sos_data[offset + 5];
-
-        // Normalize by a0
-        let b0 = b0 / a0;
-        let b1 = b1 / a0;
-        let b2 = b2 / a0;
-        let a1 = a1 / a0;
-        let a2 = a2 / a0;
-        let mut new_y = Vec::with_capacity(n_samples);
-
-        for &xn in &y {
-            // Output
-            let yn = b0 * xn + z_sec[0];
-            new_y.push(yn);
-
-            // Update state
-            let z0_new = b1 * xn - a1 * yn + z_sec[1];
-            let z1_new = b2 * xn - a2 * yn;
-            z_sec[0] = z0_new;
-            z_sec[1] = z1_new;
-        }
-
-        y = new_y;
+    if z.len() != 2 * sections.len() {
+        return Err(Error::InvalidArgument {
+            arg: "zi",
+            reason: format!("Initial state must have shape [{}, 2]", sections.len()),
+        });
     }
 
-    // Flatten final state
-    let zf_flat: Vec<f64> = z.into_iter().flatten().collect();
+    let mut y: Vec<f64> = host_vec(x)?;
+    for ((b, a), z) in sections.iter().zip(z.chunks_mut(2)) {
+        run(b, a, &mut y, z);
+    }
 
     Ok(SosfiltResult {
-        y: Tensor::from_slice(&y, &[n_samples], device)?,
-        zf: Tensor::from_slice(&zf_flat, &[n_sections, 2], device)?,
+        y: Tensor::from_slice(&y, &[y.len()], device)?,
+        zf: Tensor::from_slice(&z, &[sections.len(), 2], device)?,
     })
 }
 
@@ -359,85 +294,18 @@ fn sosfiltfilt_impl(
     padtype: Option<PadType>,
     padlen: Option<usize>,
 ) -> Result<Tensor<CpuRuntime>> {
-    let padtype = padtype.unwrap_or_default();
+    let sections = normalized_sections(sos)?;
     let padlen = padlen.unwrap_or(3 * sos.order());
-
-    let x_data: Vec<f64> = host_vec(x)?;
-    let n = x_data.len();
-
-    if n <= padlen {
-        return Err(Error::InvalidArgument {
-            arg: "x",
-            reason: format!("Input must be longer than padlen ({})", padlen),
-        });
-    }
-
-    // Pad the signal
-    let padded = match padtype {
-        PadType::None => x_data.clone(),
-        PadType::Odd => {
-            let mut result = Vec::with_capacity(n + 2 * padlen);
-            for i in (1..=padlen).rev() {
-                result.push(2.0 * x_data[0] - x_data[i]);
-            }
-            result.extend_from_slice(&x_data);
-            for i in 1..=padlen {
-                result.push(2.0 * x_data[n - 1] - x_data[n - 1 - i]);
-            }
-            result
+    let settled: Vec<_> = sections.iter().map(|(b, a)| settled(b, a)).collect();
+    forward_backward(x, padtype.unwrap_or_default(), padlen, |y| {
+        // What a section has settled on is the input of the next.
+        let mut level = y[0];
+        for ((b, a), (zi, gain)) in sections.iter().zip(&settled) {
+            let mut z = [zi[0] * level, zi[1] * level];
+            run(b, a, y, &mut z);
+            level *= gain;
         }
-        PadType::Even => {
-            let mut result = Vec::with_capacity(n + 2 * padlen);
-            for i in (1..=padlen).rev() {
-                result.push(x_data[i]);
-            }
-            result.extend_from_slice(&x_data);
-            for i in 1..=padlen {
-                result.push(x_data[n - 1 - i]);
-            }
-            result
-        }
-        PadType::Constant => {
-            let mut result = Vec::with_capacity(n + 2 * padlen);
-            for _ in 0..padlen {
-                result.push(x_data[0]);
-            }
-            result.extend_from_slice(&x_data);
-            for _ in 0..padlen {
-                result.push(x_data[n - 1]);
-            }
-            result
-        }
-    };
-
-    let device = x.device();
-    let x_padded = Tensor::from_slice(&padded, &[padded.len()], device)?;
-
-    // Forward filter
-    let forward = sosfilt_impl(sos, &x_padded, None)?;
-
-    // Reverse
-    let y1: Vec<f64> = host_vec(&forward.y)?;
-    let y1_rev: Vec<f64> = y1.into_iter().rev().collect();
-    let y1_rev_tensor = Tensor::from_slice(&y1_rev, &[y1_rev.len()], device)?;
-
-    // Backward filter
-    let backward = sosfilt_impl(sos, &y1_rev_tensor, None)?;
-
-    // Reverse again
-    let y2: Vec<f64> = host_vec(&backward.y)?;
-    let y2_rev: Vec<f64> = y2.into_iter().rev().collect();
-
-    // Remove padding
-    let start = if padtype == PadType::None { 0 } else { padlen };
-    let end = if padtype == PadType::None {
-        n
-    } else {
-        padlen + n
-    };
-
-    let output: Vec<f64> = y2_rev[start..end].to_vec();
-    Tensor::from_slice(&output, &[n], device)
+    })
 }
 
 // ============================================================================

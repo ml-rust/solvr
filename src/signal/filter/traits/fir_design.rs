@@ -25,7 +25,7 @@ pub trait FirDesignAlgorithms<R: Runtime<DType = DType>> {
     /// # Arguments
     ///
     /// * `numtaps` - Number of filter coefficients (filter length)
-    /// * `cutoff` - Cutoff frequency (normalized, 0 < f < 1)
+    /// * `cutoff` - Cutoff frequency (0 < f < 1, 1 being Nyquist), where the gain is 1/2
     ///   - For lowpass/highpass: single frequency
     ///   - For bandpass/bandstop: [low, high] frequencies
     /// * `filter_type` - Type of filter
@@ -34,7 +34,12 @@ pub trait FirDesignAlgorithms<R: Runtime<DType = DType>> {
     ///
     /// # Returns
     ///
-    /// FIR filter coefficients `[numtaps]`.
+    /// Symmetric F64 filter coefficients `[numtaps]`.
+    ///
+    /// # Errors
+    ///
+    /// A highpass or bandstop filter with an even `numtaps`, whose symmetry
+    /// forces a zero at Nyquist.
     fn firwin(
         &self,
         numtaps: usize,
@@ -56,13 +61,19 @@ pub trait FirDesignAlgorithms<R: Runtime<DType = DType>> {
     /// # Arguments
     ///
     /// * `numtaps` - Number of filter coefficients
-    /// * `freq` - Frequency points (normalized, 0 to 1)
+    /// * `freq` - Frequency points (0 to 1, 1 being Nyquist), increasing
     /// * `gain` - Desired gain at each frequency point
     /// * `antisymmetric` - If true, design Type III/IV filter (default: false)
     ///
     /// # Returns
     ///
-    /// FIR filter coefficients `[numtaps]`.
+    /// F64 filter coefficients `[numtaps]`.
+    ///
+    /// # Errors
+    ///
+    /// A nonzero gain where the filter's symmetry forces a zero: at 0 when
+    /// antisymmetric, at 1 when symmetric with an even `numtaps` or
+    /// antisymmetric with an odd one.
     fn firwin2(
         &self,
         numtaps: usize,
@@ -87,7 +98,9 @@ pub trait FirDesignAlgorithms<R: Runtime<DType = DType>> {
     ///
     /// # Returns
     ///
-    /// Minimum-phase FIR filter (half the length).
+    /// Minimum-phase F64 filter of half the length, rounded up. Its magnitude
+    /// response is the square root of the one of `h`, as from SciPy's
+    /// `minimum_phase` with its defaults.
     fn minimum_phase(&self, h: &Tensor<R>) -> Result<Tensor<R>>;
 }
 
@@ -141,13 +154,19 @@ impl FirWindow {
     ///
     /// * `ripple` - Passband ripple in dB
     /// * `atten` - Stopband attenuation in dB
-    /// * `transition_width` - Normalized transition bandwidth
+    /// * `transition_width` - Width of the transition, 1 being Nyquist
     ///
     /// # Returns
     ///
     /// Estimated filter order.
     pub fn kaiser_order(ripple: f64, atten: f64, transition_width: f64) -> usize {
-        let a = atten.max(ripple);
+        // The passband ripple as a deviation from 1: one window sets both.
+        let gain = 10f64.powf(ripple / 20.0);
+        let a = if ripple > 0.0 {
+            atten.max(-20.0 * ((gain - 1.0) / (gain + 1.0)).log10())
+        } else {
+            atten
+        };
         let n = (a - 7.95) / (2.285 * std::f64::consts::PI * transition_width);
         (n.ceil() as usize).max(1)
     }

@@ -30,7 +30,7 @@ pub trait FilterApplicationAlgorithms<R: Runtime<DType = DType>> {
     ///
     /// * `b` - Numerator coefficients `[M]` in descending power order
     /// * `a` - Denominator coefficients `[N]` in descending power order (a`[0]` should be 1)
-    /// * `x` - Input signal `[..., samples]`
+    /// * `x` - Input signal `[samples]`
     /// * `zi` - Initial filter state `[max(M,N)-1]`, or None for zero state
     ///
     /// # Returns
@@ -53,7 +53,9 @@ pub trait FilterApplicationAlgorithms<R: Runtime<DType = DType>> {
     /// 3. Apply filter backward: y2 = lfilter(b, a, y1_rev)
     /// 4. Reverse: y = reverse(y2)
     ///
-    /// This doubles the filter order but eliminates phase distortion.
+    /// This doubles the filter order but eliminates phase distortion. Each pass
+    /// starts settled on its first sample, so a constant passes a lowpass filter
+    /// unchanged up to its ends.
     ///
     /// # Arguments
     ///

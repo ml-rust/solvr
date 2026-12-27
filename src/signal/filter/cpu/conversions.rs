@@ -9,7 +9,7 @@ use crate::common::host_vec;
 use crate::signal::filter::impl_generic::{tf2zpk_impl, zpk2tf_impl};
 use crate::signal::filter::traits::conversions::{FilterConversions, SosPairing};
 use crate::signal::filter::types::{SosFilter, TransferFunction, ZpkFilter};
-use numr::error::Result;
+use numr::error::{Error, Result};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
 use numr::tensor::Tensor;
 
@@ -114,56 +114,61 @@ fn zpk2sos_cpu(
     zpk: &ZpkFilter<CpuRuntime>,
     pairing: Option<SosPairing>,
 ) -> Result<SosFilter<CpuRuntime>> {
-    let _pairing = pairing.unwrap_or_default();
     let device = zpk.zeros_real.device();
 
-    let n_zeros = zpk.num_zeros();
-    let n_poles = zpk.num_poles();
-
-    // Number of sections needed
-    let n_sections = n_poles.max(n_zeros).div_ceil(2);
-
-    if n_sections == 0 {
+    let n = zpk.num_poles().max(zpk.num_zeros());
+    if n == 0 {
         // Just a gain
         let sections = Tensor::from_slice(&[zpk.gain, 0.0, 0.0, 1.0, 0.0, 0.0], &[1, 6], device)?;
         return Ok(SosFilter::new(sections));
     }
 
     // Get poles and zeros as vectors (API boundary - small data)
-    let zeros_re: Vec<f64> = host_vec(&zpk.zeros_real)?;
-    let zeros_im: Vec<f64> = host_vec(&zpk.zeros_imag)?;
-    let poles_re: Vec<f64> = host_vec(&zpk.poles_real)?;
-    let poles_im: Vec<f64> = host_vec(&zpk.poles_imag)?;
+    let mut zeros = Roots::split(&host_vec(&zpk.zeros_real)?, &host_vec(&zpk.zeros_imag)?)?;
+    let mut poles = Roots::split(&host_vec(&zpk.poles_real)?, &host_vec(&zpk.poles_imag)?)?;
+    zeros.pad_with_origin(n);
+    poles.pad_with_origin(n);
 
-    // Sort and pair poles/zeros
-    let (paired_zeros, paired_poles) =
-        pair_poles_zeros(&zeros_re, &zeros_im, &poles_re, &poles_im)?;
+    let mut pairs: Vec<(ComplexPair, ComplexPair)> = Vec::with_capacity(n.div_ceil(2));
+    let mut odd = None;
+    if n % 2 == 1 {
+        if pairing == Some(SosPairing::KeepOdd) {
+            // An odd count leaves a real pole and a real zero: the section of
+            // order one.
+            if let Some(p) = poles.take_real(nearest_circle)
+                && let Some(z) = zeros.take_real(|z| (z - p).abs())
+            {
+                odd = Some((((z, 0.0), ORIGIN), ((p, 0.0), ORIGIN)));
+            }
+        } else {
+            zeros.real.push(0.0);
+            poles.real.push(0.0);
+        }
+    }
+    // The pole nearest the unit circle rings loudest: it gets first choice of
+    // zero, the one nearest to it, and the last place in the cascade.
+    while let Some(pole) = poles.take_pair_by(|p| nearest_circle(p.0.hypot(p.1))) {
+        let near = pole.0;
+        let zero = zeros
+            .take_pair_by(|z| (z.0 - near.0).hypot(z.1.abs() - near.1.abs()))
+            .unwrap_or((ORIGIN, ORIGIN));
+        pairs.push((zero, pole));
+    }
+    pairs.extend(odd);
+    pairs.reverse();
 
     // Build sections
-    let mut sections_data = Vec::with_capacity(n_sections * 6);
-    let remaining_gain = zpk.gain;
-
-    for i in 0..n_sections {
-        let (b0, b1, b2, a0, a1, a2) = if i < paired_poles.len() {
-            let (p1, p2) = paired_poles[i];
-            let (z1, z2) = if i < paired_zeros.len() {
-                paired_zeros[i]
-            } else {
-                ((0.0, 0.0), (0.0, 0.0))
-            };
-
-            biquad_coeffs(z1, z2, p1, p2)
-        } else {
-            (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-        };
+    let mut sections_data = Vec::with_capacity(pairs.len() * 6);
+    for (i, &((z1, z2), (p1, p2))) in pairs.iter().enumerate() {
+        let (b0, b1, b2, a0, a1, a2) = biquad_coeffs(z1, z2, p1, p2);
 
         // Distribute gain (put it all in first section)
-        let scale = if i == 0 { remaining_gain } else { 1.0 };
+        let scale = if i == 0 { zpk.gain } else { 1.0 };
 
         sections_data.extend_from_slice(&[b0 * scale, b1 * scale, b2 * scale, a0, a1, a2]);
     }
 
-    let sections = Tensor::from_slice(&sections_data, &[n_sections, 6], device)?;
+    let sections = Tensor::from_slice(&sections_data, &[pairs.len(), 6], device)?;
     Ok(SosFilter::new(sections))
 }
 
@@ -188,59 +193,43 @@ fn sos2zpk_cpu(sos: &SosFilter<CpuRuntime>) -> Result<ZpkFilter<CpuRuntime>> {
     // Get all section data at once (API boundary)
     let sections_data: Vec<f64> = host_vec(&sos.sections)?;
 
-    let mut all_zeros_re = Vec::new();
-    let mut all_zeros_im = Vec::new();
-    let mut all_poles_re = Vec::new();
-    let mut all_poles_im = Vec::new();
+    let mut zeros = Vec::new();
+    let mut poles = Vec::new();
     let mut gain = 1.0;
 
-    for i in 0..n_sections {
-        let offset = i * 6;
-        let (b0, b1, b2) = (
-            sections_data[offset],
-            sections_data[offset + 1],
-            sections_data[offset + 2],
-        );
-        let (a0, a1, a2) = (
-            sections_data[offset + 3],
-            sections_data[offset + 4],
-            sections_data[offset + 5],
-        );
-
-        // Accumulate gain from numerator leading coefficient
-        gain *= b0 / a0;
-
-        // Find zeros of numerator (roots of b0 + b1*z^-1 + b2*z^-2)
-        let (z1_re, z1_im, z2_re, z2_im) = quadratic_roots(b2, b1, b0);
-        if b2.abs() > 1e-14 || b1.abs() > 1e-14 {
-            all_zeros_re.push(z1_re);
-            all_zeros_im.push(z1_im);
-            if b2.abs() > 1e-14 {
-                all_zeros_re.push(z2_re);
-                all_zeros_im.push(z2_im);
-            }
+    for section in sections_data.as_chunks::<6>().0 {
+        let (b, a) = section.split_at(3);
+        if a[0] == 0.0 {
+            return Err(Error::InvalidArgument {
+                arg: "sos",
+                reason: "Leading denominator coefficient cannot be zero".to_string(),
+            });
         }
-
-        // Find poles of denominator
-        let (p1_re, p1_im, p2_re, p2_im) = quadratic_roots(a2, a1, a0);
-        if a2.abs() > 1e-14 || a1.abs() > 1e-14 {
-            all_poles_re.push(p1_re);
-            all_poles_im.push(p1_im);
-            if a2.abs() > 1e-14 {
-                all_poles_re.push(p2_re);
-                all_poles_im.push(p2_im);
-            }
-        }
+        // In powers of z the section is (b0 z^2 + b1 z + b2) / (a0 z^2 + a1 z + a2).
+        let (lead, roots) = quadratic_roots(b[0], b[1], b[2]);
+        gain *= lead / a[0];
+        zeros.extend(roots);
+        poles.extend(quadratic_roots(a[0], a[1], a[2]).1);
     }
 
-    let n_zeros = all_zeros_re.len();
-    let n_poles = all_poles_re.len();
+    // A section of order below two holds a zero and a pole at the origin,
+    // which cancel.
+    while let Some(z) = zeros.iter().position(|&z| z == ORIGIN)
+        && let Some(p) = poles.iter().position(|&p| p == ORIGIN)
+    {
+        zeros.remove(z);
+        poles.remove(p);
+    }
 
+    let part = |roots: &[Complex], pick: fn(&Complex) -> f64| {
+        let values: Vec<f64> = roots.iter().map(pick).collect();
+        Tensor::from_slice(&values, &[values.len()], device)
+    };
     Ok(ZpkFilter::new(
-        Tensor::from_slice(&all_zeros_re, &[n_zeros], device)?,
-        Tensor::from_slice(&all_zeros_im, &[n_zeros], device)?,
-        Tensor::from_slice(&all_poles_re, &[n_poles], device)?,
-        Tensor::from_slice(&all_poles_im, &[n_poles], device)?,
+        part(&zeros, |z| z.0)?,
+        part(&zeros, |z| z.1)?,
+        part(&poles, |p| p.0)?,
+        part(&poles, |p| p.1)?,
         gain,
     ))
 }
@@ -249,106 +238,130 @@ fn sos2zpk_cpu(sos: &SosFilter<CpuRuntime>) -> Result<ZpkFilter<CpuRuntime>> {
 // Helper functions
 // ============================================================================
 
-/// Find roots of quadratic az^2 + bz + c.
-fn quadratic_roots(a: f64, b: f64, c: f64) -> (f64, f64, f64, f64) {
-    if a.abs() < 1e-14 {
-        // Linear equation
-        if b.abs() < 1e-14 {
-            return (0.0, 0.0, 0.0, 0.0);
+const ORIGIN: Complex = (0.0, 0.0);
+
+/// The leading nonzero coefficient of `a z^2 + b z + c`, 0 with none, and its
+/// roots.
+fn quadratic_roots(a: f64, b: f64, c: f64) -> (f64, Vec<Complex>) {
+    if a == 0.0 {
+        return if b == 0.0 {
+            (c, vec![])
+        } else {
+            (b, vec![(-c / b + 0.0, 0.0)])
+        };
+    }
+    let half = -0.5 * b / a;
+    let product = c / a;
+    let disc = half * half - product;
+    let roots = if disc < 0.0 {
+        let im = (-disc).sqrt();
+        vec![(half, im), (half, -im)]
+    } else {
+        // The larger root first: the other follows without cancellation.
+        let large = half + disc.sqrt().copysign(half);
+        let small = if large == 0.0 { 0.0 } else { product / large };
+        vec![(large + 0.0, 0.0), (small + 0.0, 0.0)]
+    };
+    (a, roots)
+}
+
+/// How far a pole's magnitude is from the unit circle.
+fn nearest_circle(magnitude: f64) -> f64 {
+    (1.0 - magnitude.abs()).abs()
+}
+
+/// The roots of a real polynomial: conjugate pairs, held by the root above the
+/// real axis, and real roots.
+struct Roots {
+    complex: Vec<Complex>,
+    real: Vec<f64>,
+}
+
+impl Roots {
+    fn split(re: &[f64], im: &[f64]) -> Result<Self> {
+        let mut above = Vec::new();
+        let mut below = Vec::new();
+        let mut real = Vec::new();
+        for (&re, &im) in re.iter().zip(im) {
+            let size = re.hypot(im).max(1.0);
+            if im.abs() <= 1e-10 * size {
+                real.push(re);
+            } else if im > 0.0 {
+                above.push((re, im));
+            } else {
+                below.push((re, -im));
+            }
         }
-        let root = -c / b;
-        return (root, 0.0, 0.0, 0.0);
+        // Each root above the axis takes the nearest mirror image below it.
+        for &(re, im) in &above {
+            let gap = |q: &Complex| (q.0 - re).hypot(q.1 - im);
+            let mate = below
+                .iter()
+                .enumerate()
+                .min_by(|a, b| gap(a.1).total_cmp(&gap(b.1)))
+                .map(|(i, q)| (i, gap(q)));
+            match mate {
+                Some((i, gap)) if gap <= 1e-6 * re.hypot(im).max(1.0) => {
+                    below.swap_remove(i);
+                }
+                _ => return Err(unpaired(re, im)),
+            }
+        }
+        if let Some(&(re, im)) = below.first() {
+            return Err(unpaired(re, -im));
+        }
+        Ok(Self {
+            complex: above,
+            real,
+        })
     }
 
-    let disc = b * b - 4.0 * a * c;
-    if disc >= 0.0 {
-        // Real roots
-        let sqrt_disc = disc.sqrt();
-        let r1 = (-b + sqrt_disc) / (2.0 * a);
-        let r2 = (-b - sqrt_disc) / (2.0 * a);
-        (r1, 0.0, r2, 0.0)
-    } else {
-        // Complex conjugate roots
-        let real = -b / (2.0 * a);
-        let imag = (-disc).sqrt() / (2.0 * a);
-        (real, imag, real, -imag)
+    /// Adds roots at the origin up to `n` roots.
+    fn pad_with_origin(&mut self, n: usize) {
+        let count = 2 * self.complex.len() + self.real.len();
+        self.real.extend(std::iter::repeat_n(0.0, n - count));
+    }
+
+    /// Removes the real root of the least `cost`.
+    fn take_real(&mut self, cost: impl Fn(f64) -> f64) -> Option<f64> {
+        let (i, _) = self
+            .real
+            .iter()
+            .enumerate()
+            .min_by(|a, b| cost(*a.1).total_cmp(&cost(*b.1)))?;
+        Some(self.real.swap_remove(i))
+    }
+
+    /// Removes the root of the least `cost` and its partner: its conjugate,
+    /// or the real root of the next least cost.
+    fn take_pair_by(&mut self, cost: impl Fn(Complex) -> f64) -> Option<ComplexPair> {
+        let on_axis = |r: f64| cost((r, 0.0));
+        let best_real = self.real.iter().map(|&r| on_axis(r)).min_by(f64::total_cmp);
+        let best_complex = self
+            .complex
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (i, cost(p)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        match (best_complex, best_real) {
+            (Some((i, c)), real) if real.is_none_or(|r| c <= r) => {
+                let (re, im) = self.complex.swap_remove(i);
+                Some(((re, im), (re, -im)))
+            }
+            _ => {
+                let first = self.take_real(on_axis)?;
+                let second = self.take_real(on_axis).unwrap_or(0.0);
+                Some(((first, 0.0), (second, 0.0)))
+            }
+        }
     }
 }
 
-/// Pair poles and zeros for SOS conversion.
-fn pair_poles_zeros(
-    zeros_re: &[f64],
-    zeros_im: &[f64],
-    poles_re: &[f64],
-    poles_im: &[f64],
-) -> Result<(Vec<ComplexPair>, Vec<ComplexPair>)> {
-    // Separate into complex conjugate pairs and real values
-    let mut complex_poles: Vec<(f64, f64)> = Vec::new();
-    let mut real_poles: Vec<f64> = Vec::new();
-
-    let mut i = 0;
-    while i < poles_re.len() {
-        if poles_im[i].abs() > 1e-10 {
-            complex_poles.push((poles_re[i], poles_im[i].abs()));
-            if i + 1 < poles_im.len() && (poles_im[i] + poles_im[i + 1]).abs() < 1e-10 {
-                i += 1;
-            }
-        } else {
-            real_poles.push(poles_re[i]);
-        }
-        i += 1;
+fn unpaired(re: f64, im: f64) -> Error {
+    Error::InvalidArgument {
+        arg: "zpk",
+        reason: format!("The complex root {re} + {im}i has no conjugate"),
     }
-
-    let mut complex_zeros: Vec<(f64, f64)> = Vec::new();
-    let mut real_zeros: Vec<f64> = Vec::new();
-
-    i = 0;
-    while i < zeros_re.len() {
-        if zeros_im[i].abs() > 1e-10 {
-            complex_zeros.push((zeros_re[i], zeros_im[i].abs()));
-            if i + 1 < zeros_im.len() && (zeros_im[i] + zeros_im[i + 1]).abs() < 1e-10 {
-                i += 1;
-            }
-        } else {
-            real_zeros.push(zeros_re[i]);
-        }
-        i += 1;
-    }
-
-    // Build pole pairs (complex pairs first, then real pairs)
-    let mut pole_pairs: Vec<((f64, f64), (f64, f64))> = Vec::new();
-
-    for (re, im) in &complex_poles {
-        pole_pairs.push(((*re, *im), (*re, -*im)));
-    }
-
-    // Pair real poles
-    let mut j = 0;
-    while j + 1 < real_poles.len() {
-        pole_pairs.push(((real_poles[j], 0.0), (real_poles[j + 1], 0.0)));
-        j += 2;
-    }
-    if j < real_poles.len() {
-        pole_pairs.push(((real_poles[j], 0.0), (0.0, 0.0)));
-    }
-
-    // Build zero pairs similarly
-    let mut zero_pairs: Vec<((f64, f64), (f64, f64))> = Vec::new();
-
-    for (re, im) in &complex_zeros {
-        zero_pairs.push(((*re, *im), (*re, -*im)));
-    }
-
-    j = 0;
-    while j + 1 < real_zeros.len() {
-        zero_pairs.push(((real_zeros[j], 0.0), (real_zeros[j + 1], 0.0)));
-        j += 2;
-    }
-    if j < real_zeros.len() {
-        zero_pairs.push(((real_zeros[j], 0.0), (0.0, 0.0)));
-    }
-
-    Ok((zero_pairs, pole_pairs))
 }
 
 /// Compute biquad coefficients from a zero pair and pole pair.

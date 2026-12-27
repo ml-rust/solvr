@@ -95,8 +95,11 @@ pub trait FilterConversions<R: Runtime<DType = DType>> {
     /// # Pairing Strategy
     ///
     /// - `Nearest`: Pair poles with nearest zeros (default, most stable)
-    /// - `MinimumPhase`: Place zeros inside unit circle first
-    /// - `KeepOdd`: Don't pair the odd pole/zero
+    /// - `MinimumPhase`: Same as `Nearest`
+    /// - `KeepOdd`: Leave an odd pole and zero alone in the first section
+    ///
+    /// A filter with fewer zeros than poles, or fewer poles than zeros, is
+    /// filled up at the origin, as SciPy does.
     ///
     /// # Arguments
     ///
@@ -131,8 +134,10 @@ pub enum SosPairing {
     /// Pair poles with nearest zeros (most numerically stable).
     #[default]
     Nearest,
-    /// Pair to achieve minimum phase response.
+    /// Same as `Nearest`: how roots are paired never changes the response or its
+    /// phase.
     MinimumPhase,
-    /// Keep odd pole/zero unpaired (for odd-order filters).
+    /// Pair as `Nearest`, with the odd pole and zero of an odd order alone in
+    /// the first section.
     KeepOdd,
 }

@@ -303,8 +303,8 @@ where
     };
 
     // Add zeros at origin for degree matching
-    // Each original zero becomes 2 zeros, so we need 2*(n_poles - n_zeros) zeros at origin
-    let extra_zeros = 2 * n_poles.saturating_sub(n_zeros);
+    // Each missing zero leaves one at the origin and one at infinity
+    let extra_zeros = n_poles.saturating_sub(n_zeros);
     let new_zeros_real = if extra_zeros > 0 {
         let origin_re = Tensor::zeros(&[extra_zeros], dtype, device)?;
         if n_zeros > 0 {
@@ -427,23 +427,23 @@ where
     let new_poles_real = interleave_tensors(client, &p1_re, &p2_re)?;
     let new_poles_imag = interleave_tensors(client, &p1_im, &p2_im)?;
 
-    // Gain transformation
+    // The gain at infinity is the prototype's at DC: k * prod(|z|) / prod(|p|)
     let mut gain = proto.gain;
 
     if n_zeros > 0 {
-        // Divide by product of zero magnitudes
+        // Multiply by product of zero magnitudes
         let zero_mag = complex_mag(client, &proto.zeros_real, &proto.zeros_imag)?;
         let log_mag = client.log(&client.add_scalar(&zero_mag, 1e-30)?)?;
         let sum_log: f64 = client.sum(&log_mag, &[0], false)?.item()?;
-        gain /= sum_log.exp();
+        gain *= sum_log.exp();
     }
 
     if n_poles > 0 {
-        // Multiply by product of pole magnitudes
+        // Divide by product of pole magnitudes
         let pole_mag = complex_mag(client, &proto.poles_real, &proto.poles_imag)?;
         let log_mag = client.log(&client.add_scalar(&pole_mag, 1e-30)?)?;
         let sum_log: f64 = client.sum(&log_mag, &[0], false)?.item()?;
-        gain *= sum_log.exp();
+        gain /= sum_log.exp();
     }
 
     Ok(AnalogPrototype::new(
