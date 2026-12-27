@@ -14,6 +14,7 @@
 //! Additionally, the matrices are tiny (n×n where n is filter order, typically 1-20).
 //! GPU transfer overhead would far exceed any potential computation benefit.
 
+use crate::common::host_vec;
 use crate::signal::filter::traits::state_space::StateSpaceConversions;
 use crate::signal::filter::types::{StateSpace, TransferFunction};
 use numr::dtype::DType;
@@ -39,8 +40,8 @@ impl StateSpaceConversions<CpuRuntime> for CpuClient {
 ///
 /// Uses the controllable canonical form (companion matrix form).
 fn tf2ss_impl(tf: &TransferFunction<CpuRuntime>) -> Result<StateSpace<CpuRuntime>> {
-    let b_data: Vec<f64> = tf.b.to_vec();
-    let a_data: Vec<f64> = tf.a.to_vec();
+    let b_data: Vec<f64> = host_vec(&tf.b)?;
+    let a_data: Vec<f64> = host_vec(&tf.a)?;
     let device = tf.b.device();
 
     let nb = b_data.len();
@@ -137,7 +138,7 @@ fn ss2tf_impl(ss: &StateSpace<CpuRuntime>) -> Result<TransferFunction<CpuRuntime
 
     if n == 0 {
         // Zero-order system: H(z) = D
-        let d_data: Vec<f64> = ss.d.to_vec();
+        let d_data: Vec<f64> = host_vec(&ss.d)?;
         let d_val = if d_data.is_empty() { 0.0 } else { d_data[0] };
 
         return Ok(TransferFunction::new(
@@ -146,10 +147,10 @@ fn ss2tf_impl(ss: &StateSpace<CpuRuntime>) -> Result<TransferFunction<CpuRuntime
         ));
     }
 
-    let a_data: Vec<f64> = ss.a.to_vec();
-    let b_data: Vec<f64> = ss.b.to_vec();
-    let c_data: Vec<f64> = ss.c.to_vec();
-    let d_data: Vec<f64> = ss.d.to_vec();
+    let a_data: Vec<f64> = host_vec(&ss.a)?;
+    let b_data: Vec<f64> = host_vec(&ss.b)?;
+    let c_data: Vec<f64> = host_vec(&ss.c)?;
+    let d_data: Vec<f64> = host_vec(&ss.d)?;
 
     // Compute characteristic polynomial det(sI - A) using Faddeev-LeVerrier algorithm
     // This gives the denominator coefficients

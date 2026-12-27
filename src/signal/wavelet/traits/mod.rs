@@ -1,5 +1,6 @@
 //! Wavelet transform algorithm traits.
 use crate::DType;
+use crate::common::host_vec;
 
 use super::types::Wavelet;
 use numr::error::Result;
@@ -179,8 +180,8 @@ pub struct CwtResult<R: Runtime<DType = DType>> {
 impl<R: Runtime<DType = DType>> CwtResult<R> {
     /// Get magnitude of CWT coefficients.
     pub fn magnitude(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = self.coeffs_real.to_vec();
-        let im: Vec<f64> = self.coeffs_imag.to_vec();
+        let re: Vec<f64> = host_vec(&self.coeffs_real)?;
+        let im: Vec<f64> = host_vec(&self.coeffs_imag)?;
 
         let mag: Vec<f64> = re
             .iter()
@@ -195,8 +196,8 @@ impl<R: Runtime<DType = DType>> CwtResult<R> {
 
     /// Get phase of CWT coefficients.
     pub fn phase(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = self.coeffs_real.to_vec();
-        let im: Vec<f64> = self.coeffs_imag.to_vec();
+        let re: Vec<f64> = host_vec(&self.coeffs_real)?;
+        let im: Vec<f64> = host_vec(&self.coeffs_imag)?;
 
         let phase: Vec<f64> = re
             .iter()

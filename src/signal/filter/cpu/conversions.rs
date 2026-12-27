@@ -5,6 +5,7 @@
 //! with tiny data sizes (n_sections typically 1-10, each 6 floats) where GPU
 //! transfer overhead far exceeds the computation time.
 
+use crate::common::host_vec;
 use crate::signal::filter::impl_generic::{tf2zpk_impl, zpk2tf_impl};
 use crate::signal::filter::traits::conversions::{FilterConversions, SosPairing};
 use crate::signal::filter::types::{SosFilter, TransferFunction, ZpkFilter};
@@ -78,7 +79,7 @@ fn sos2tf_cpu(
     }
 
     // Get all section data at once (API boundary)
-    let sections_data: Vec<f64> = sos.sections.to_vec();
+    let sections_data: Vec<f64> = host_vec(&sos.sections)?;
 
     // Start with first section [b0, b1, b2, a0, a1, a2]
     let mut b = Tensor::from_slice(&sections_data[0..3], &[3], device)?;
@@ -129,10 +130,10 @@ fn zpk2sos_cpu(
     }
 
     // Get poles and zeros as vectors (API boundary - small data)
-    let zeros_re: Vec<f64> = zpk.zeros_real.to_vec();
-    let zeros_im: Vec<f64> = zpk.zeros_imag.to_vec();
-    let poles_re: Vec<f64> = zpk.poles_real.to_vec();
-    let poles_im: Vec<f64> = zpk.poles_imag.to_vec();
+    let zeros_re: Vec<f64> = host_vec(&zpk.zeros_real)?;
+    let zeros_im: Vec<f64> = host_vec(&zpk.zeros_imag)?;
+    let poles_re: Vec<f64> = host_vec(&zpk.poles_real)?;
+    let poles_im: Vec<f64> = host_vec(&zpk.poles_imag)?;
 
     // Sort and pair poles/zeros
     let (paired_zeros, paired_poles) =
@@ -185,7 +186,7 @@ fn sos2zpk_cpu(sos: &SosFilter<CpuRuntime>) -> Result<ZpkFilter<CpuRuntime>> {
     }
 
     // Get all section data at once (API boundary)
-    let sections_data: Vec<f64> = sos.sections.to_vec();
+    let sections_data: Vec<f64> = host_vec(&sos.sections)?;
 
     let mut all_zeros_re = Vec::new();
     let mut all_zeros_im = Vec::new();

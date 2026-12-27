@@ -3,6 +3,7 @@
 pub mod cobyla;
 pub mod qp_subproblem;
 pub mod slsqp;
+mod sqp;
 pub mod trust_constr;
 
 pub use cobyla::cobyla_impl;

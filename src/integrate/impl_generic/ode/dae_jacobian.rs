@@ -50,22 +50,32 @@ where
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
     F: Fn(&DualTensor<R>, &DualTensor<R>, &DualTensor<R>, &C) -> Result<DualTensor<R>>,
 {
-    // Wrap t in DualTensor with no tangent (not differentiating w.r.t. time)
-    let t_dual = DualTensor::new(t.clone(), None);
-    let yp_const = DualTensor::new(yp.clone(), None);
-    let y_const = DualTensor::new(y.clone(), None);
-
-    // J_y = ∂F/∂y (yp held constant)
-    let j_y = jacobian_autograd(client, |y_dual, c| f(&t_dual, y_dual, &yp_const, c), y)?;
-
-    // J_yp = ∂F/∂y' (y held constant)
-    // Need fresh t_dual since the closure moved the previous one
-    let t_dual_2 = DualTensor::new(t.clone(), None);
-    let j_yp = jacobian_autograd(client, |yp_dual, c| f(&t_dual_2, &y_const, yp_dual, c), yp)?;
+    let (j_y, j_yp) = dae_partials(client, f, t, y, yp)?;
 
     // Combined: J = J_y + coeff * J_yp
     let scaled_j_yp = client.mul_scalar(&j_yp, coeff)?;
     client.add(&j_y, &scaled_j_yp)
+}
+
+/// Compute `dF/dy` and `dF/dy'`.
+pub(super) fn dae_partials<R, C, F>(
+    client: &C,
+    f: &F,
+    t: &Tensor<R>,
+    y: &Tensor<R>,
+    yp: &Tensor<R>,
+) -> Result<(Tensor<R>, Tensor<R>)>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + RuntimeClient<R>,
+    F: Fn(&DualTensor<R>, &DualTensor<R>, &DualTensor<R>, &C) -> Result<DualTensor<R>>,
+{
+    let fixed = |v: &Tensor<R>| DualTensor::new(v.clone(), None);
+    let (t, y_fixed, yp_fixed) = (fixed(t), fixed(y), fixed(yp));
+    Ok((
+        jacobian_autograd(client, |y, c| f(&t, y, &yp_fixed, c), y)?,
+        jacobian_autograd(client, |yp, c| f(&t, &y_fixed, yp, c), yp)?,
+    ))
 }
 
 /// Evaluate the DAE residual F(t, y, y') at primal values (no differentiation).

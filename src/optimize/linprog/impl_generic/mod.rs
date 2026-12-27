@@ -5,7 +5,7 @@ mod milp;
 mod simplex;
 
 pub use milp::{MilpOptionsInternal, milp_impl};
-pub use simplex::{TensorLinProgResult, simplex_impl};
+pub use simplex::simplex_impl;
 
 use numr::runtime::Runtime;
 use numr::tensor::Tensor;

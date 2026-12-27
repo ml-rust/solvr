@@ -40,8 +40,7 @@ where
     let mut num_components = 0;
 
     // Build adjacency list from CSR
-    // For undirected graphs, GraphData already stores both directions,
-    // so we just read the CSR as-is.
+    // An undirected GraphData already stores both directions.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for u in 0..n {
@@ -50,6 +49,10 @@ where
         for &v_idx in col_indices.iter().take(end).skip(start) {
             let v = v_idx as usize;
             adj[u].push(v);
+            // A directed edge joins its ends both ways here.
+            if graph.directed {
+                adj[v].push(u);
+            }
         }
     }
 

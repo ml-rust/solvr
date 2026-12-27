@@ -3,6 +3,7 @@
 //! Quaternion-based rotations with conversions to/from matrices and Euler angles.
 //! All operations use tensor ops for GPU acceleration.
 
+use crate::common::host_vec;
 use crate::spatial::traits::rotation::{EulerOrder, Rotation};
 use numr::dtype::DType;
 use numr::error::{Error, Result};
@@ -81,7 +82,7 @@ where
     }
 
     // Extract matrix elements
-    let mat_data: Vec<f64> = matrix.to_vec();
+    let mat_data: Vec<f64> = host_vec(matrix)?;
     let device = matrix.device();
     let _dtype = matrix.dtype();
 
@@ -168,7 +169,7 @@ where
         });
     }
 
-    let angles_data: Vec<f64> = angles.to_vec();
+    let angles_data: Vec<f64> = host_vec(angles)?;
     let device = angles.device();
     let n = if is_batch { shape[0] } else { 1 };
 
@@ -263,8 +264,8 @@ where
     let axis_norm = client.sqrt(&axis_norm_sq)?;
     let axis_normalized = client.div(axis, &axis_norm.broadcast_to(axis.shape())?)?;
 
-    let axis_data: Vec<f64> = axis_normalized.to_vec();
-    let angle_data: Vec<f64> = angle.to_vec();
+    let axis_data: Vec<f64> = host_vec(&axis_normalized)?;
+    let angle_data: Vec<f64> = host_vec(angle)?;
     let device = axis.device();
 
     let n = if is_batch { axis_shape[0] } else { 1 };
@@ -303,7 +304,7 @@ where
     let shape = rotvec.shape();
     let is_batch = shape.len() == 2;
 
-    let rotvec_data: Vec<f64> = rotvec.to_vec();
+    let rotvec_data: Vec<f64> = host_vec(rotvec)?;
     let device = rotvec.device();
 
     let n = if is_batch { shape[0] } else { 1 };
@@ -358,7 +359,7 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let quat_data: Vec<f64> = rot.quaternions.to_vec();
+    let quat_data: Vec<f64> = host_vec(&rot.quaternions)?;
     let device = rot.quaternions.device();
     let _dtype = rot.quaternions.dtype();
 
@@ -409,6 +410,50 @@ where
     Tensor::<R>::from_slice(&matrices, &shape, device)
 }
 
+/// The angles around x, y and z of the unit quaternion `[w, x, y, z]`.
+///
+/// `R = R_i(θ_i) R_j(θ_j) R_k(θ_k)` for the axes in the order given. Where the
+/// middle angle is a right angle the other two turn around the same axis: the
+/// last one is then 0.
+fn euler_angles(q: &[f64], order: EulerOrder) -> [f64; 3] {
+    let (w, x, y, z) = (q[0], q[1], q[2], q[3]);
+    let r = [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - w * z),
+            2.0 * (x * z + w * y),
+        ],
+        [
+            2.0 * (x * y + w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - w * x),
+        ],
+        [
+            2.0 * (x * z - w * y),
+            2.0 * (y * z + w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ];
+    let (i, j, k, sign) = match order {
+        EulerOrder::XYZ => (0, 1, 2, 1.0),
+        EulerOrder::YZX => (1, 2, 0, 1.0),
+        EulerOrder::ZXY => (2, 0, 1, 1.0),
+        EulerOrder::XZY => (0, 2, 1, -1.0),
+        EulerOrder::YXZ => (1, 0, 2, -1.0),
+        EulerOrder::ZYX => (2, 1, 0, -1.0),
+    };
+    let mut angles = [0.0; 3];
+    let cos = r[i][i].hypot(r[i][j]);
+    angles[j] = (sign * r[i][k]).atan2(cos);
+    if cos > 1e-7 {
+        angles[i] = (-sign * r[j][k]).atan2(r[k][k]);
+        angles[k] = (-sign * r[i][j]).atan2(r[i][i]);
+    } else {
+        angles[i] = (sign * r[k][j]).atan2(r[j][j]);
+    }
+    angles
+}
+
 /// Convert rotation to Euler angles.
 pub fn rotation_as_euler_impl<R, C>(
     _client: &C,
@@ -419,7 +464,7 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let quat_data: Vec<f64> = rot.quaternions.to_vec();
+    let quat_data: Vec<f64> = host_vec(&rot.quaternions)?;
     let device = rot.quaternions.device();
 
     let n = if rot.is_batch {
@@ -431,47 +476,7 @@ where
     let mut angles = Vec::with_capacity(n * 3);
 
     for i in 0..n {
-        let offset = i * 4;
-        let w = quat_data[offset];
-        let x = quat_data[offset + 1];
-        let y = quat_data[offset + 2];
-        let z = quat_data[offset + 3];
-
-        // Convert to Euler based on order
-        let (a, b, c) = match order {
-            EulerOrder::XYZ => {
-                let sinp = 2.0 * (w * y - z * x);
-                let cosp = (1.0 - 2.0 * (y * y + x * x)).sqrt();
-                (
-                    (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y)),
-                    sinp.atan2(cosp),
-                    (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)),
-                )
-            }
-            EulerOrder::ZYX => {
-                let sinp = 2.0 * (w * y - z * x);
-                let cosp = (1.0 - sinp * sinp).sqrt();
-                (
-                    (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)),
-                    sinp.atan2(cosp),
-                    (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y)),
-                )
-            }
-            // Simplified - other orders follow similar patterns
-            _ => {
-                let sinp = 2.0 * (w * y - z * x);
-                let cosp = (1.0 - sinp * sinp).sqrt();
-                (
-                    (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y)),
-                    sinp.atan2(cosp),
-                    (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)),
-                )
-            }
-        };
-
-        angles.push(a);
-        angles.push(b);
-        angles.push(c);
+        angles.extend(euler_angles(&quat_data[i * 4..(i + 1) * 4], order));
     }
 
     let shape = if rot.is_batch { vec![n, 3] } else { vec![3] };
@@ -485,7 +490,7 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let quat_data: Vec<f64> = rot.quaternions.to_vec();
+    let quat_data: Vec<f64> = host_vec(&rot.quaternions)?;
     let device = rot.quaternions.device();
 
     let n = if rot.is_batch {
@@ -584,8 +589,8 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let q1_data: Vec<f64> = r1.quaternions.to_vec();
-    let q2_data: Vec<f64> = r2.quaternions.to_vec();
+    let q1_data: Vec<f64> = host_vec(&r1.quaternions)?;
+    let q2_data: Vec<f64> = host_vec(&r2.quaternions)?;
     let device = r1.quaternions.device();
 
     let is_batch = r1.is_batch || r2.is_batch;
@@ -639,7 +644,7 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let quat_data: Vec<f64> = rot.quaternions.to_vec();
+    let quat_data: Vec<f64> = host_vec(&rot.quaternions)?;
     let device = rot.quaternions.device();
 
     let n = if rot.is_batch {
@@ -679,8 +684,8 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let q1_data: Vec<f64> = r1.quaternions.to_vec();
-    let q2_data: Vec<f64> = r2.quaternions.to_vec();
+    let q1_data: Vec<f64> = host_vec(&r1.quaternions)?;
+    let q2_data: Vec<f64> = host_vec(&r2.quaternions)?;
     let device = r1.quaternions.device();
 
     let is_batch = r1.is_batch || r2.is_batch;
@@ -808,7 +813,7 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let quat_data: Vec<f64> = rot.quaternions.to_vec();
+    let quat_data: Vec<f64> = host_vec(&rot.quaternions)?;
     let device = rot.quaternions.device();
 
     let n = if rot.is_batch {

@@ -7,7 +7,9 @@
 //! Zero GPU↔CPU transfers in algorithm code.
 
 use crate::interpolate::error::{InterpolateError, InterpolateResult};
-use crate::interpolate::impl_generic::bspline::{build_knot_vector_tensor, compute_basis_matrix};
+use crate::interpolate::impl_generic::bspline::{
+    build_knot_vector_tensor, compute_basis_matrix, point_count,
+};
 use crate::interpolate::traits::bspline::BSplineBoundary;
 use crate::interpolate::traits::rect_bivariate_spline::BivariateSpline;
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
@@ -36,8 +38,8 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + CompareOps<R> + LinearAlgebraAlgorithms<R> + RuntimeClient<R>,
 {
-    let nx = x.shape()[0];
-    let ny = y.shape()[0];
+    let nx = point_count(x, "x")?;
+    let ny = point_count(y, "y")?;
 
     // Validate inputs
     if z.shape().len() != 2 || z.shape()[0] != nx || z.shape()[1] != ny {
@@ -49,7 +51,7 @@ where
     }
     if nx <= degree_x || ny <= degree_y {
         return Err(InterpolateError::InsufficientData {
-            required: (degree_x + 1).max(degree_y + 1),
+            required: degree_x.max(degree_y).saturating_add(1),
             actual: nx.min(ny),
             context: "rect_bivariate_spline_fit: need at least degree+1 points per axis"
                 .to_string(),
@@ -115,8 +117,8 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + CompareOps<R> + RuntimeClient<R>,
 {
-    let m = xi.shape()[0];
-    if yi.shape()[0] != m {
+    let m = point_count(xi, "xi")?;
+    if point_count(yi, "yi")? != m {
         return Err(InterpolateError::ShapeMismatch {
             expected: m,
             actual: yi.shape()[0],
@@ -186,10 +188,10 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + CompareOps<R> + RuntimeClient<R>,
 {
-    let m = xi.shape()[0];
+    let m = point_count(xi, "xi")?;
     let device = client.device();
 
-    if yi.shape()[0] != m {
+    if point_count(yi, "yi")? != m {
         return Err(InterpolateError::ShapeMismatch {
             expected: m,
             actual: yi.shape()[0],

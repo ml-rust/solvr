@@ -81,15 +81,14 @@ impl Distribution for Poisson {
     }
 
     fn entropy(&self) -> f64 {
-        // Approximate entropy using Stirling
-        // H ≈ λ(1 - ln(λ)) + e^(-λ) Σ(λ^k ln(k!) / k!)
-        // For large λ: H ≈ 0.5 * ln(2πeλ)
-        0.5 * (2.0 * std::f64::consts::PI * std::f64::consts::E * self.lambda).ln()
+        if self.var() > super::NORMAL_ENTROPY_VARIANCE {
+            return 0.5 * (2.0 * std::f64::consts::PI * std::f64::consts::E * self.var()).ln();
+        }
+        super::entropy_by_sum(self.mode() as u64, u64::MAX, |k| self.log_pmf(k))
     }
 
     fn median(&self) -> f64 {
-        // Approximate: floor(λ + 1/3 - 0.02/λ)
-        (self.lambda + 1.0 / 3.0 - 0.02 / self.lambda).floor()
+        self.ppf(0.5).map_or(f64::NAN, |k| k as f64)
     }
 
     fn mode(&self) -> f64 {

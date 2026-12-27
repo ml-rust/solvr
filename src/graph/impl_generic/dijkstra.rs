@@ -13,7 +13,7 @@ use numr::tensor::Tensor;
 
 use crate::graph::traits::types::{GraphData, ShortestPathResult};
 
-use super::helpers::{extract_csr_arrays, validate_node};
+use super::helpers::{extract_csr_arrays, require_non_negative, validate_node};
 
 /// Dijkstra's single-source shortest paths via binary heap.
 ///
@@ -31,6 +31,7 @@ where
 
     // Extract CSR at API boundary (one time, not in loop)
     let (row_ptrs, col_indices, values, n) = extract_csr_arrays(graph)?;
+    require_non_negative(&values, "dijkstra")?;
 
     // Get device from graph adjacency
     let device = match &graph.adjacency {

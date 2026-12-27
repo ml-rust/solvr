@@ -5,6 +5,7 @@
 
 use crate::cluster::traits::optics::{OpticsOptions, OpticsResult};
 use crate::cluster::validation::{validate_cluster_dtype, validate_data_2d};
+use crate::common::host_vec;
 use numr::dtype::DType;
 use numr::error::Result;
 use numr::ops::{
@@ -177,8 +178,8 @@ where
     // Xi steep-down/steep-up extraction is inherently sequential (each point's
     // classification depends on whether we're inside an open steep-down region).
     // Transfer the O(n) reachability plot for CPU-side processing.
-    let reach_vec: Vec<f64> = reachability.to_vec();
-    let order_vec: Vec<f64> = ordering.to_vec();
+    let reach_vec: Vec<f64> = host_vec(reachability)?;
+    let order_vec: Vec<f64> = host_vec(ordering)?;
 
     // Xi steep-down/steep-up detection
     let mut labels_vec = vec![-1i64; n];

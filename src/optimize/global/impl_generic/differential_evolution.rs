@@ -3,6 +3,7 @@
 //! Population stored as `Vec<Tensor<R>>` where each element is shape `[n]`.
 //! All tensor operations stay on device.
 
+use crate::common::host_vec;
 use numr::dtype::DType;
 use numr::error::Result;
 use numr::ops::{CompareOps, RandomOps, ScalarOps, TensorOps};
@@ -12,7 +13,7 @@ use numr::tensor::Tensor;
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::global::GlobalOptions;
 
-use super::{clamp_to_bounds, validate_bounds};
+use super::{Draws, clamp_to_bounds, validate_bounds};
 
 /// Tensor-based result from differential evolution.
 #[derive(Debug, Clone)]
@@ -50,6 +51,8 @@ where
     // Validate bounds using tensor ops
     validate_bounds(client, lower_bounds, upper_bounds)?;
 
+    let draws = Draws::new(client, options.seed);
+
     // DE parameters
     let pop_size = (15 * n).max(25);
     let f_scale = 0.8;
@@ -64,7 +67,7 @@ where
             })?;
 
     // Initialize population as Vec<Tensor<R>> - each element is shape [n]
-    let mut population = init_population(client, lower_bounds, &bounds_range, pop_size, n)?;
+    let mut population = init_population(client, &draws, lower_bounds, &bounds_range, pop_size, n)?;
 
     // Evaluate initial population - must iterate (function returns scalar)
     let mut fitness = evaluate_population(&f, &population)?;
@@ -96,7 +99,7 @@ where
         // DE iteration: for each individual, create trial and possibly replace
         for i in 0..pop_size {
             // Select three distinct random individuals (not i)
-            let (r0, r1, r2) = select_random_indices::<R, C>(client, pop_size, i)?;
+            let (r0, r1, r2) = select_random_indices::<R, C>(&draws, pop_size, i)?;
 
             // Get references to individuals for mutation
             let x_r0 = &population[r0];
@@ -127,7 +130,7 @@ where
             let mutant = clamp_to_bounds(client, &mutant_unclamped, lower_bounds, upper_bounds)?;
 
             // Crossover: create trial vector using tensor ops
-            let trial = crossover(client, x_i, &mutant, cr, n, &indices)?;
+            let trial = crossover(client, &draws, x_i, &mutant, cr, n, &indices)?;
 
             // Evaluate trial
             let trial_fitness = f(&trial).map_err(|e| OptimizeError::NumericalError {
@@ -160,6 +163,7 @@ where
 /// Initialize population as Vec<Tensor<R>> with uniform random within bounds.
 fn init_population<R, C>(
     client: &C,
+    draws: &Draws<'_, C>,
     lower: &Tensor<R>,
     range: &Tensor<R>,
     pop_size: usize,
@@ -173,12 +177,11 @@ where
 
     for _ in 0..pop_size {
         // Generate random [n] in [0, 1)
-        let rand_ind =
-            client
-                .rand(&[n], DType::F64)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("de: rand individual - {}", e),
-                })?;
+        let rand_ind = draws
+            .rand(&[n], DType::F64)
+            .map_err(|e| OptimizeError::NumericalError {
+                message: format!("de: rand individual - {}", e),
+            })?;
 
         // individual = lower + rand * range
         let scaled = client
@@ -218,8 +221,10 @@ where
 ///
 /// Uses tensor ops to select elements: where (rand < cr OR index == j_rand), use mutant, else target.
 /// No to_vec()/from_slice() - all computation stays on device.
+#[allow(clippy::too_many_arguments)]
 fn crossover<R, C>(
     client: &C,
+    draws: &Draws<'_, C>,
     target: &Tensor<R>,
     mutant: &Tensor<R>,
     cr: f64,
@@ -231,7 +236,7 @@ where
     C: TensorOps<R> + ScalarOps<R> + CompareOps<R> + RandomOps<R> + RuntimeClient<R>,
 {
     // Generate random mask [n] in [0, 1)
-    let rand_mask = client
+    let rand_mask = draws
         .rand(&[n], DType::F64)
         .map_err(|e| OptimizeError::NumericalError {
             message: format!("de: crossover rand - {}", e),
@@ -253,12 +258,12 @@ where
         })?;
 
     // Generate j_rand: random index in [0, n) - single scalar extraction is acceptable
-    let rand_idx = client
+    let rand_idx = draws
         .rand(&[1], DType::F64)
         .map_err(|e| OptimizeError::NumericalError {
             message: format!("de: j_rand - {}", e),
         })?;
-    let j_rand_val: Vec<f64> = rand_idx.to_vec();
+    let j_rand_val: Vec<f64> = host_vec(&rand_idx)?;
     let j_rand = (j_rand_val[0] * n as f64) as usize;
 
     // Create j_rand tensor for comparison
@@ -305,7 +310,7 @@ where
 /// Uses tensor random ops to generate random values, then extracts as scalars.
 /// Single-scalar extraction is acceptable (not arrays).
 fn select_random_indices<R, C>(
-    client: &C,
+    draws: &Draws<'_, C>,
     pop_size: usize,
     exclude: usize,
 ) -> OptimizeResult<(usize, usize, usize)>
@@ -315,12 +320,12 @@ where
 {
     // Generate 6 random values to select 3 distinct indices (with buffer for collision retry).
     // We need 3 unique indices != exclude; 6 gives ~99% success rate for typical pop_size >= 10.
-    let rand_vals = client
+    let rand_vals = draws
         .rand(&[6], DType::F64)
         .map_err(|e| OptimizeError::NumericalError {
             message: format!("de: select random - {}", e),
         })?;
-    let vals: Vec<f64> = rand_vals.to_vec();
+    let vals: Vec<f64> = host_vec(&rand_vals)?;
 
     let mut selected = Vec::with_capacity(3);
     let mut idx = 0;

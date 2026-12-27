@@ -6,6 +6,7 @@
 //! number of frequencies. GPU can help parallelize across frequencies, but
 //! the algorithm structure limits potential speedup compared to FFT-based methods.
 use crate::DType;
+use crate::common::{host_vec, len_1d};
 
 use numr::error::{Error, Result};
 use numr::ops::{ReduceOps, ScalarOps, TensorOps, UtilityOps};
@@ -28,12 +29,12 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + TensorOps<R> + ReduceOps<R> + UtilityOps<R> + RuntimeClient<R>,
 {
-    let n_samples = t.shape()[0];
-    let n_freqs = freqs.shape()[0];
+    let n_samples = len_1d(t, "t")?;
+    let n_freqs = len_1d(freqs, "freqs")?;
     let device = t.device();
     let dtype = t.dtype();
 
-    if n_samples != x.shape()[0] {
+    if n_samples != len_1d(x, "x")? {
         return Err(Error::InvalidArgument {
             arg: "x",
             reason: "t and x must have the same length".to_string(),
@@ -65,7 +66,7 @@ where
     // atan2 - this is not easily vectorizable across frequencies without
     // outer product operations. We iterate over frequencies but use tensor
     // ops within each frequency computation.
-    let freqs_data: Vec<f64> = freqs.to_vec();
+    let freqs_data: Vec<f64> = host_vec(freqs)?;
     let mut power_vec = Vec::with_capacity(n_freqs);
 
     for &freq in &freqs_data {

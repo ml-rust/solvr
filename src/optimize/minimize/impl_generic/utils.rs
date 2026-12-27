@@ -1,5 +1,6 @@
 //! Utility functions for optimization algorithms using tensors.
 
+use crate::common::host_vec;
 use numr::dtype::DType;
 use numr::error::{Error, Result};
 use numr::ops::{ScalarOps, TensorOps};
@@ -289,7 +290,7 @@ where
     F: Fn(&Tensor<R>) -> Result<f64>,
 {
     let n = x.shape().first().copied().unwrap_or(0);
-    let x_vals: Vec<f64> = x.to_vec();
+    let x_vals: Vec<f64> = host_vec(x)?;
     let mut grad_vals = vec![0.0; n];
     let mut x_probe = x_vals.clone();
 
@@ -335,7 +336,7 @@ where
         return client.fill(&[m, 0], 0.0, DType::F64);
     }
 
-    let x_vals: Vec<f64> = x.to_vec();
+    let x_vals: Vec<f64> = host_vec(x)?;
     let mut x_probe = x_vals.clone();
     let mut jac_columns: Vec<Tensor<R>> = Vec::with_capacity(n);
 

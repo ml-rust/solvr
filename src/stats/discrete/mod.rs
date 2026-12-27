@@ -16,6 +16,40 @@ pub use multinomial::Multinomial;
 pub use negative_binomial::NegativeBinomial;
 pub use poisson::Poisson;
 
+/// The entropy of a distribution with one mode, summed outwards from it until
+/// the terms no longer count. `last` is the largest value with any probability.
+pub(crate) fn entropy_by_sum(mode: u64, last: u64, log_pmf: impl Fn(u64) -> f64) -> f64 {
+    let term = |k: u64| {
+        let log_p = log_pmf(k);
+        if log_p == f64::NEG_INFINITY {
+            0.0
+        } else {
+            -log_p * log_p.exp()
+        }
+    };
+    let mut sum = 0.0;
+    for k in (0..=mode).rev() {
+        let t = term(k);
+        sum += t;
+        // A probability near 1 has a term near 0 without being in the tail.
+        if t < 1e-18 && log_pmf(k) < -1.0 {
+            break;
+        }
+    }
+    for k in mode.saturating_add(1)..=last {
+        let t = term(k);
+        sum += t;
+        if t < 1e-18 && log_pmf(k) < -1.0 {
+            break;
+        }
+    }
+    sum
+}
+
+/// Variances from which the normal approximation of the entropy is exact to
+/// about 10 digits.
+pub(crate) const NORMAL_ENTROPY_VARIANCE: f64 = 1e10;
+
 /// Helper for computing log-binomial coefficients.
 pub(crate) fn log_binom(n: u64, k: u64) -> f64 {
     use super::continuous::special::lgamma;

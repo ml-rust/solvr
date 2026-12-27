@@ -165,8 +165,10 @@ pub struct ComponentResult<R: Runtime<DType = DType>> {
 pub struct FlowResult<R: Runtime<DType = DType>> {
     /// Maximum flow value.
     pub max_flow: f64,
-    /// Flow on each edge as a sparse matrix [n, n].
+    /// Flow from each node to each other, a dense `[n, n]` matrix flattened to `[n * n]`.
     pub flow: Tensor<R>,
+    /// Total cost of the flow, from the algorithms that take costs.
+    pub total_cost: Option<f64>,
 }
 
 /// Options for eigenvector centrality.
@@ -211,7 +213,7 @@ impl Default for PageRankOptions {
 /// Options for min-cost flow.
 #[derive(Debug, Clone, Default)]
 pub struct MinCostFlowOptions {
-    /// Cost per unit flow on each edge (sparse matrix [n, n]).
+    /// Cost per unit flow from each node to each other: `n * n` values, row by row.
     /// If None, all costs are 1.
     pub costs: Option<Vec<f64>>,
     /// Maximum flow to push. If None, finds min-cost max flow.

@@ -72,7 +72,7 @@ use crate::stats::{
     validate_stats_dtype,
 };
 use numr::error::{Error, Result};
-use numr::ops::TensorOps;
+use numr::ops::{CompareOps, ScalarOps, TensorOps};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
@@ -267,7 +267,7 @@ where
 pub fn spearmanr_impl<R, C>(client: &C, x: &Tensor<R>, y: &Tensor<R>) -> Result<TensorTestResult<R>>
 where
     R: Runtime<DType = DType>,
-    C: TensorOps<R> + RuntimeClient<R>,
+    C: TensorOps<R> + ScalarOps<R> + CompareOps<R> + RuntimeClient<R>,
 {
     validate_stats_dtype(x.dtype())?;
     validate_stats_dtype(y.dtype())?;
@@ -279,8 +279,8 @@ where
         });
     }
 
-    let x_ranks = compute_ranks(client, x)?;
-    let y_ranks = compute_ranks(client, y)?;
+    let (x_ranks, _) = compute_ranks(client, x)?;
+    let (y_ranks, _) = compute_ranks(client, y)?;
 
     pearsonr_impl(client, &x_ranks, &y_ranks)
 }
@@ -373,11 +373,23 @@ where
     })
 }
 
+/// What a rank statistic is divided by when `ties`, the sum of `t³ - t` over
+/// groups of equal values, is part of `all`, its value when all are equal.
+fn tie_correction(ties: f64, all: f64) -> Result<f64> {
+    if ties >= all {
+        return Err(Error::InvalidArgument {
+            arg: "groups",
+            reason: "all values are equal, so they have no ranks to compare".to_string(),
+        });
+    }
+    Ok(1.0 - ties / all)
+}
+
 /// Generic implementation of Kruskal-Wallis H-test.
 pub fn kruskal_impl<R, C>(client: &C, groups: &[&Tensor<R>]) -> Result<TensorTestResult<R>>
 where
     R: Runtime<DType = DType>,
-    C: TensorOps<R> + RuntimeClient<R>,
+    C: TensorOps<R> + ScalarOps<R> + CompareOps<R> + RuntimeClient<R>,
 {
     if groups.len() < 2 {
         return Err(Error::InvalidArgument {
@@ -409,7 +421,7 @@ where
 
     let combined = client.cat(&group_refs, 0)?;
     let n_total = combined.numel();
-    let ranks = compute_ranks(client, &combined)?;
+    let (ranks, ties) = compute_ranks(client, &combined)?;
 
     // H = [12 / (N(N+1))] * Σ (R_i^2 / n_i) - 3(N+1)
     // Compute rank sums per group using narrow on device
@@ -426,6 +438,7 @@ where
     }
 
     let h = 12.0 / (n_f * (n_f + 1.0)) * sum_term - 3.0 * (n_f + 1.0);
+    let h = h / tie_correction(ties, n_f * (n_f * n_f - 1.0))?;
     let df = groups.len() as f64 - 1.0;
 
     let chi2 = ChiSquared::new_f64(df).map_err(|e| Error::InvalidArgument {
@@ -447,7 +460,7 @@ pub fn friedmanchisquare_impl<R, C>(
 ) -> Result<TensorTestResult<R>>
 where
     R: Runtime<DType = DType>,
-    C: TensorOps<R> + RuntimeClient<R>,
+    C: TensorOps<R> + ScalarOps<R> + CompareOps<R> + RuntimeClient<R>,
 {
     if groups.len() < 3 {
         return Err(Error::InvalidArgument {
@@ -488,18 +501,22 @@ where
     let group_refs: Vec<&Tensor<R>> = group_contigs.iter().collect();
     let stacked = client.cat(&group_refs, 0)?; // [k, n]
 
-    // argsort along dim=0 gives rank ordering per subject
-    let indices = client.argsort(&stacked, 0, false)?; // [k, n]
-
-    // Build ranks: scatter 1-based ranks into original positions per column
-    let ranks_seq = {
-        // Create [k, 1] rank values 1..k, broadcast to [k, n]
-        let r = client.arange(1.0, (k + 1) as f64, 1.0, dtype)?;
-        let r_col = r.reshape(&[k, 1])?;
-        r_col.broadcast_to(&[k, n])?
-    };
-    let zeros = Tensor::<R>::full_scalar(&[k, n], dtype, 0.0, device)?;
-    let ranks = client.scatter(&zeros, 0, &indices, &ranks_seq)?; // [k, n]
+    // The rank of a treatment among those of one subject: 1, one more for each
+    // smaller value, and half for each equal one besides itself.
+    let mut ranks = Tensor::<R>::full_scalar(&[k, n], dtype, 0.5, device)?;
+    let mut ties = -((n * k) as f64);
+    let mut equal = Tensor::<R>::full_scalar(&[k, n], dtype, 0.0, device)?;
+    for j in 0..k {
+        let other = stacked
+            .narrow(0, j, 1)?
+            .broadcast_to(&[k, n])?
+            .contiguous()?;
+        let same = client.eq(&other, &stacked)?;
+        ranks = client.add(&ranks, &client.lt(&other, &stacked)?)?;
+        ranks = client.add(&ranks, &client.mul_scalar(&same, 0.5)?)?;
+        equal = client.add(&equal, &same)?;
+    }
+    ties += extract_scalar(&client.sum(&client.mul(&equal, &equal)?, &[0, 1], false)?)?;
 
     // Rank sums per treatment: sum along dim=1 → [k]
     let rank_sums = client.sum(&ranks, &[1], false)?; // [k]
@@ -512,6 +529,7 @@ where
     let all_dims_k: Vec<usize> = (0..rank_sums_sq.ndim()).collect();
     let sum_r_sq = extract_scalar(&client.sum(&rank_sums_sq, &all_dims_k, false)?)?;
     let chi2_stat = 12.0 / (n_f * k_f * (k_f + 1.0)) * sum_r_sq - 3.0 * n_f * (k_f + 1.0);
+    let chi2_stat = chi2_stat / tie_correction(ties, n_f * k_f * (k_f * k_f - 1.0))?;
 
     let df = k_f - 1.0;
     let chi2_dist = ChiSquared::new_f64(df).map_err(|e| Error::InvalidArgument {

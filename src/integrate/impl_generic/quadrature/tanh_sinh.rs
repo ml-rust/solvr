@@ -3,6 +3,7 @@
 //! Highly effective for integrals with endpoint singularities.
 //! Uses the transformation x = tanh(π/2 * sinh(t)).
 use crate::DType;
+use crate::common::host_vec;
 
 use numr::error::Result;
 use numr::ops::{ScalarOps, TensorOps};
@@ -42,6 +43,7 @@ where
     let mut integral = 0.0;
     let mut prev_integral = 0.0;
     let mut neval = 0;
+    let mut error = f64::INFINITY;
 
     // Start with h = 1, then halve
     let mut h = 1.0;
@@ -65,7 +67,7 @@ where
         // Batch evaluate function
         let x_tensor = Tensor::<R>::from_slice(&x_transformed, &[x_transformed.len()], device)?;
         let f_values = f(&x_tensor)?;
-        let f_vec: Vec<f64> = f_values.to_vec();
+        let f_vec: Vec<f64> = host_vec(&f_values)?;
         neval += f_vec.len();
 
         // Compute weighted sum
@@ -86,7 +88,7 @@ where
 
         // Check convergence
         if level > 0 {
-            let error = (integral - prev_integral).abs();
+            error = (integral - prev_integral).abs();
             let tolerance = options.atol + options.rtol * integral.abs();
 
             if error < tolerance {
@@ -104,7 +106,6 @@ where
     }
 
     // Did not converge, return best estimate
-    let error = (integral - prev_integral).abs();
     let result_tensor = Tensor::<R>::from_slice(&[integral], &[1], device)?;
 
     Ok(QuadResult {
@@ -128,10 +129,9 @@ fn generate_tanh_sinh_points(h: f64, max_t: f64, level: usize) -> (Vec<f64>, Vec
 
     // For level 0, use all points at spacing h
     // For level > 0, only add the new midpoints
-    let step = h;
-    let offset = if level == 0 { 0.0 } else { h / 2.0 };
+    // (the odd multiples of h; the even ones belong to the level before)
 
-    // Center point (t = 0 + offset)
+    // Center point
     if level == 0 {
         let t = 0.0;
         let (x, w) = tanh_sinh_point(t);
@@ -145,7 +145,7 @@ fn generate_tanh_sinh_points(h: f64, max_t: f64, level: usize) -> (Vec<f64>, Vec
     // Positive and negative t
     let mut k = 1;
     loop {
-        let t = k as f64 * step + offset;
+        let t = k as f64 * h;
         if t > max_t {
             break;
         }

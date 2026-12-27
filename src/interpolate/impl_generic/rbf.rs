@@ -186,7 +186,20 @@ where
 {
     let device = client.device();
     let q_shape = query.shape().to_vec();
-    let m = q_shape[0];
+    let d = model.centers.shape().get(1).copied().unwrap_or(0);
+    let &[m, dims] = q_shape.as_slice() else {
+        return Err(InterpolateError::InvalidParameter {
+            parameter: "query".to_string(),
+            message: format!("query must be [m, d], got shape {q_shape:?}"),
+        });
+    };
+    if dims != d {
+        return Err(InterpolateError::DimensionMismatch {
+            expected: d,
+            actual: dims,
+            context: "rbf_evaluate: query vs centers".to_string(),
+        });
+    }
 
     // Compute distances from query points to centers
     let dist = cdist_euclidean(client, query, &model.centers)?;

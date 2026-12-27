@@ -100,7 +100,7 @@ impl Distribution for StudentT {
         let half_nu = self.nu / 2.0;
         let half_nu_plus_1 = (self.nu + 1.0) / 2.0;
         half_nu_plus_1 * (special::digamma(half_nu_plus_1) - special::digamma(half_nu))
-            + 0.5 * (self.nu * PI).ln()
+            + 0.5 * self.nu.ln()
             + special::lbeta(half_nu, 0.5)
     }
 

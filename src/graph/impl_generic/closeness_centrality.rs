@@ -10,7 +10,7 @@ use numr::tensor::Tensor;
 
 use crate::graph::traits::types::GraphData;
 
-use super::helpers::extract_csr_arrays;
+use super::helpers::{extract_csr_arrays, require_non_negative};
 
 /// Closeness centrality.
 ///
@@ -22,6 +22,7 @@ where
     C: RuntimeClient<R>,
 {
     let (row_ptrs, col_indices, values, n) = extract_csr_arrays(graph)?;
+    require_non_negative(&values, "closeness_centrality")?;
 
     let device = match &graph.adjacency {
         SparseTensor::Csr(csr) => csr.values().device().clone(),
@@ -62,8 +63,8 @@ where
         }
 
         // Sum of distances to reachable nodes
-        let total_dist: f64 = dist.iter().filter(|d| d.is_finite() && **d > 0.0).sum();
-        let reachable = dist.iter().filter(|d| d.is_finite() && **d > 0.0).count();
+        let total_dist: f64 = dist.iter().filter(|d| d.is_finite()).sum();
+        let reachable = dist.iter().filter(|d| d.is_finite()).count() - 1;
 
         if reachable > 0 && total_dist > 0.0 {
             closeness[source] = reachable as f64 / total_dist;

@@ -126,9 +126,11 @@ impl Default for FdmOptions {
 pub struct TimeDependentOptions {
     /// Time span [t_start, t_end].
     pub t_span: [f64; 2],
-    /// Time step size. None = adaptive.
+    /// Longest time step. The solver takes shorter ones where accuracy needs
+    /// them. None = no limit.
     pub dt: Option<f64>,
-    /// Save solution every N steps (0 = only final).
+    /// Save solution every N steps from the first on, and the final one
+    /// (0 = only final).
     pub save_every: usize,
 }
 

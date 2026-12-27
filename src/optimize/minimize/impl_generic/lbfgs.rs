@@ -44,8 +44,8 @@ use numr::tensor::Tensor;
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::minimize::MinimizeOptions;
 
-use super::helpers::{TensorMinimizeResult, backtracking_line_search_tensor};
-use super::utils::{SINGULAR_THRESHOLD, finite_difference_gradient, tensor_dot, tensor_norm};
+use super::helpers::{TensorMinimizeResult, is_flat, step_downhill};
+use super::utils::{finite_difference_gradient, tensor_dot, tensor_norm};
 
 /// Options specific to L-BFGS.
 #[derive(Debug, Clone)]
@@ -133,9 +133,23 @@ where
         let p = two_loop_recursion(client, &grad, &s_history, &y_history, &rho_history)?;
 
         // Line search
-        let (x_new, fx_new, evals) =
-            backtracking_line_search_tensor(client, &f, &x, &p, fx, &grad)?;
-        nfev += evals;
+        let (step, restarted) =
+            step_downhill(client, &f, &x, &p, fx, &grad, 0.9, options.base.eps)?;
+        nfev += step.nfev;
+        let Some((x_new, fx_new)) = step.found else {
+            return Ok(TensorMinimizeResult {
+                x,
+                fun: fx,
+                iterations: iter + 1,
+                nfev,
+                converged: is_flat(grad_norm, fx),
+            });
+        };
+        if restarted {
+            s_history.clear();
+            y_history.clear();
+            rho_history.clear();
+        }
 
         // Compute step difference: s = x_new - x
         let s = client
@@ -176,7 +190,7 @@ where
         // Compute rho = 1 / (y^T s)
         let ys = tensor_dot(client, &y, &s)?;
 
-        if ys.abs() > SINGULAR_THRESHOLD {
+        if ys > 0.0 && (1.0 / ys).is_finite() {
             let rho = 1.0 / ys;
 
             // Update history (FIFO circular buffer)
@@ -258,11 +272,7 @@ where
     let s_y = tensor_dot(client, &s_history[last_idx], &y_history[last_idx])?;
     let y_y = tensor_dot(client, &y_history[last_idx], &y_history[last_idx])?;
 
-    let gamma = if y_y.abs() > SINGULAR_THRESHOLD {
-        s_y / y_y
-    } else {
-        1.0
-    };
+    let gamma = if y_y > 0.0 { s_y / y_y } else { 1.0 };
 
     let mut r = client
         .mul_scalar(&q, gamma)

@@ -58,10 +58,10 @@ where
     let x_contig = x.contiguous()?;
     let n = x_contig.numel();
 
-    if n < k + 1 {
+    if n <= k {
         return Err(Error::InvalidArgument {
             arg: "x",
-            reason: format!("need at least {} samples for k={}", k + 1, k),
+            reason: format!("need more than {k} samples for k={k}, got {n}"),
         });
     }
     if k == 0 {
@@ -222,6 +222,12 @@ where
     };
 
     // Compute bin indices on device: bin_i = clamp(round((x - min) / range * (bins-1)), 0, bins-1)
+    let cells = bins
+        .checked_mul(bins)
+        .ok_or_else(|| Error::InvalidArgument {
+            arg: "bins",
+            reason: format!("{bins} bins need too many cells"),
+        })?;
     let bins_f = (bins - 1) as f64;
     let x_min_t = Tensor::<R>::full_scalar(x_contig.shape(), dtype, x_min, device)?;
     let x_shifted = client.sub(&x_contig, &x_min_t)?;
@@ -245,7 +251,7 @@ where
 
     // Build joint histogram via scatter_reduce (sum ones at joint indices)
     let ones = Tensor::<R>::full_scalar(&[n], dtype, 1.0, device)?;
-    let joint_zeros = Tensor::<R>::full_scalar(&[bins * bins], dtype, 0.0, device)?;
+    let joint_zeros = Tensor::<R>::full_scalar(&[cells], dtype, 0.0, device)?;
     let joint_hist = client.scatter_reduce(
         &joint_zeros,
         0,
@@ -272,7 +278,7 @@ where
     let px_py_flat = px_py.reshape(&[bins * bins])?;
 
     // Compute log(pxy / (px*py)) where both > 0
-    let epsilon = Tensor::<R>::full_scalar(&[bins * bins], dtype, 1e-300, device)?;
+    let epsilon = Tensor::<R>::full_scalar(&[cells], dtype, 1e-300, device)?;
     let pxy_safe = client.maximum(&pxy, &epsilon)?;
     let pxpy_safe = client.maximum(&px_py_flat, &epsilon)?;
     let ratio = client.div(&pxy_safe, &pxpy_safe)?;

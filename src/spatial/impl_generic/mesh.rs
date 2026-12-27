@@ -3,6 +3,7 @@
 //! Provides ear clipping triangulation, QEM mesh simplification,
 //! and Laplacian/Taubin mesh smoothing.
 use crate::DType;
+use crate::common::host_vec;
 
 use crate::spatial::traits::mesh::{Mesh, SimplificationMethod, SmoothingMethod};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
@@ -32,16 +33,16 @@ where
     }
     let n = shape[0];
     let n_dims = shape[1];
-    if n < 3 {
+    if n < 3 || n_dims < 2 {
         return Err(Error::ShapeMismatch {
-            expected: vec![3, n_dims],
+            expected: vec![3, n_dims.max(2)],
             got: shape.to_vec(),
         });
     }
 
     // Extract vertex data for the sequential ear-clipping algorithm.
     // This is an API boundary transfer — the algorithm is inherently sequential.
-    let verts: Vec<f64> = vertices.to_vec();
+    let verts: Vec<f64> = host_vec(vertices)?;
 
     let mut indices: Vec<usize> = (0..n).collect();
     let mut triangles: Vec<[usize; 3]> = Vec::with_capacity(n - 2);
@@ -181,8 +182,8 @@ where
     }
 
     // Extract data — QEM is inherently sequential (greedy collapses)
-    let verts: Vec<f64> = mesh.vertices.to_vec();
-    let tris: Vec<f64> = mesh.triangles.to_vec();
+    let verts: Vec<f64> = host_vec(&mesh.vertices)?;
+    let tris: Vec<f64> = host_vec(&mesh.triangles)?;
 
     let mut vertices: Vec<[f64; 3]> = Vec::with_capacity(n_verts);
     for i in 0..n_verts {
@@ -427,7 +428,7 @@ where
 
     // Build adjacency matrix from triangles.
     // We need to extract triangle indices (API boundary) to build adjacency.
-    let tri_data: Vec<f64> = mesh.triangles.to_vec();
+    let tri_data: Vec<f64> = host_vec(&mesh.triangles)?;
 
     // Build adjacency as a dense matrix [n_verts, n_verts] (1 if connected)
     let device = client.device();

@@ -11,7 +11,11 @@ pub enum ScatteredMethod {
     /// Nearest neighbor interpolation.
     Nearest,
     /// Linear interpolation based on Delaunay triangulation (2D only).
+    /// NaN for queries outside the convex hull of the points.
     Linear,
+    /// The mean of all values, weighed by the inverse square of the distance.
+    /// Works in any dimension, everywhere.
+    InverseDistance,
 }
 
 /// Scattered data interpolation algorithms.

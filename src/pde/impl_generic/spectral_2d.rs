@@ -3,17 +3,24 @@
 //! Uses tensor product of 1D Chebyshev differentiation matrices:
 //! D_xx = D^2 kron I, D_yy = I kron D^2.
 use crate::DType;
+use crate::common::host_vec;
 
 use numr::ops::{LinalgOps, ScalarOps, TensorOps};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
 use crate::pde::error::{PdeError, PdeResult};
-use crate::pde::types::{BoundaryCondition, BoundarySpec, SpectralResult};
+use crate::pde::types::{BoundarySpec, SpectralResult};
 
+use super::boundary::{SideBc, read_boundary};
 use super::chebyshev::{chebyshev_diff_matrix, chebyshev_nodes};
+use super::stencil::Stencil;
+use super::time::grid_values;
 
 /// Solve -nabla^2 u = f on [-1,1]^2 with Chebyshev collocation.
+///
+/// `f_rhs`, the solution and the values along a side follow the nodes, which
+/// run from 1 down to -1 on both axes. `Left` and `Bottom` are the sides at -1.
 pub fn spectral_2d_impl<R, C>(
     client: &C,
     f_rhs: &Tensor<R>,
@@ -71,25 +78,36 @@ where
         .map_err(PdeError::from)?;
 
     // Get mutable system data
-    let mut sys_data: Vec<f64> = neg_laplacian.to_vec();
-    let f_data: Vec<f64> = f_rhs.to_vec();
-    let mut rhs = vec![0.0; total];
-    rhs[..total.min(f_data.len())].copy_from_slice(&f_data[..total.min(f_data.len())]);
+    let mut sys_data: Vec<f64> = host_vec(&neg_laplacian)?;
+    let mut rhs = grid_values(f_rhs, &[npx, npy], "f_rhs")?;
 
     // Identify boundary nodes and apply Dirichlet BCs
-    let bc_val = extract_spectral_2d_bc_value(boundary)?;
+    // The nodes run from 1 down to -1, so the low side of an axis comes last.
+    let mut ends = read_boundary(boundary, &[npx, npy])?;
+    if ends
+        .sides
+        .iter()
+        .flatten()
+        .any(|s| !matches!(s, SideBc::Dirichlet(_)))
+    {
+        return Err(PdeError::InvalidBoundary {
+            context: "Only Dirichlet BCs supported for spectral 2D".to_string(),
+        });
+    }
+    ends.sides.iter_mut().for_each(|s| s.reverse());
+    ends.order.iter_mut().for_each(|side| side.1 = 1 - side.1);
+    let held = Stencil::new(&[npx, npy], &[1.0, 1.0], &ends).fixed;
 
     for i in 0..npx {
         for j in 0..npy {
             let idx = i * npy + j;
-            let is_boundary = i == 0 || i == nx || j == 0 || j == ny;
 
-            if is_boundary {
+            if let Some(value) = held[idx] {
                 // Replace row with identity
                 for k in 0..total {
                     sys_data[idx * total + k] = if k == idx { 1.0 } else { 0.0 };
                 }
-                rhs[idx] = bc_val;
+                rhs[idx] = value;
             }
         }
     }
@@ -115,22 +133,4 @@ where
         solution: solution_2d,
         nodes,
     })
-}
-
-fn extract_spectral_2d_bc_value<R: Runtime<DType = DType>>(
-    boundary: &[BoundarySpec<R>],
-) -> PdeResult<f64> {
-    if let Some(spec) = boundary.first() {
-        match &spec.condition {
-            BoundaryCondition::Dirichlet(vals) => {
-                let v: Vec<f64> = vals.to_vec();
-                Ok(if v.is_empty() { 0.0 } else { v[0] })
-            }
-            _ => Err(PdeError::InvalidBoundary {
-                context: "Only Dirichlet BCs supported for spectral 2D".to_string(),
-            }),
-        }
-    } else {
-        Ok(0.0) // Default: homogeneous Dirichlet
-    }
 }

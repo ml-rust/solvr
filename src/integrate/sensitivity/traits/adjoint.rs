@@ -23,16 +23,15 @@ use crate::integrate::error::IntegrateResult;
 /// For ODE: dy/dt = f(t, y, p) with cost J = g(y(T))
 ///
 /// The adjoint method computes ∂J/∂p efficiently via:
-/// 1. Forward pass: Solve ODE, store checkpoints
+/// 1. Forward pass: Solve ODE, keep its steps
 /// 2. Terminal condition: λ(T) = ∂g/∂y(T)
 /// 3. Adjoint ODE: dλ/dt = -λᵀ · (∂f/∂y), integrated backward
 /// 4. Parameter gradient: ∂J/∂p = ∫₀ᵀ λᵀ · (∂f/∂p) dt
 ///
-/// # Memory Efficiency
+/// # Memory
 ///
-/// The checkpointing approach trades computation for memory:
-/// - O(n_checkpoints) memory instead of O(n_steps)
-/// - Recomputes forward solution between checkpoints during backward pass
+/// Every step of the forward pass is kept for the backward pass, so memory
+/// grows with the number of steps.
 pub trait AdjointSensitivityAlgorithms<R: Runtime<DType = DType>> {
     /// Compute parameter gradients using adjoint sensitivity analysis.
     ///

@@ -115,13 +115,7 @@ impl Distribution for Beta {
     }
 
     fn median(&self) -> f64 {
-        // No closed form in general; use PPF
-        // Approximation for α, β > 1
-        if self.alpha > 1.0 && self.beta > 1.0 {
-            (self.alpha - 1.0 / 3.0) / (self.alpha + self.beta - 2.0 / 3.0)
-        } else {
-            self.ppf(0.5).unwrap_or(self.mean())
-        }
+        self.ppf(0.5).unwrap_or(f64::NAN)
     }
 
     fn mode(&self) -> f64 {

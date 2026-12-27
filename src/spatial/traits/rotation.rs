@@ -10,6 +10,8 @@ use numr::runtime::Runtime;
 use numr::tensor::Tensor;
 
 /// Euler angle convention specifying the order of rotations.
+///
+/// The three angles are always those around x, y and z, whatever the order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EulerOrder {
     /// Intrinsic rotations: X then Y then Z (most common in aerospace)

@@ -37,16 +37,8 @@ where
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
     F: Fn(&Tensor<R>) -> Result<Tensor<R>>,
 {
-    let [t_start, t_end] = t_span;
-
-    // Determine step size and number of steps
-    let (dt, n_steps) = match options.n_steps {
-        Some(n) => ((t_end - t_start) / n as f64, n),
-        None => {
-            let n = ((t_end - t_start) / options.dt).ceil() as usize;
-            (options.dt, n.max(1))
-        }
-    };
+    let t_start = t_span[0];
+    let (dt, n_steps) = steps(t_span, options)?;
 
     // Initialize
     let mut q = q0.clone();
@@ -114,16 +106,8 @@ where
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
     F: Fn(&Tensor<R>) -> Result<Tensor<R>>,
 {
-    let [t_start, t_end] = t_span;
-
-    // Determine step size and number of steps
-    let (dt, n_steps) = match options.n_steps {
-        Some(n) => ((t_end - t_start) / n as f64, n),
-        None => {
-            let n = ((t_end - t_start) / options.dt).ceil() as usize;
-            (options.dt, n.max(1))
-        }
-    };
+    let t_start = t_span[0];
+    let (dt, n_steps) = steps(t_span, options)?;
 
     // Initialize
     let mut q = q0.clone();
@@ -165,6 +149,36 @@ where
     }
 
     build_symplectic_result(client, &t_values, &q_values, &p_values)
+}
+
+/// The step size and the number of steps that end exactly at the end of the
+/// span: the longest steps that are not longer than `dt`, unless their number
+/// is given.
+fn steps(t_span: [f64; 2], options: &SymplecticOptions) -> IntegrateResult<(f64, usize)> {
+    let length = t_span[1] - t_span[0];
+    let n = match options.n_steps {
+        Some(n) => n as f64,
+        // Rounding must not add a step where dt divides the span.
+        None => (length.abs() / options.dt - 1e-9).ceil(),
+    };
+    if length == 0.0 || !length.is_finite() {
+        return Err(IntegrateError::InvalidInterval {
+            a: t_span[0],
+            b: t_span[1],
+            context: "symplectic integrator".to_string(),
+        });
+    }
+    let usable = match options.n_steps {
+        Some(n) => n > 0,
+        None => options.dt > 0.0 && n < 1e15,
+    };
+    if !usable {
+        return Err(IntegrateError::InvalidInput {
+            context: "symplectic integrator: needs a positive dt or number of steps".to_string(),
+        });
+    }
+    let n = n.max(1.0);
+    Ok((length / n, n as usize))
 }
 
 /// Build the symplectic result struct.

@@ -447,9 +447,8 @@ pub struct BDFOptions<R: Runtime<DType = DType>> {
     /// Higher orders are more accurate but may be less stable for very stiff problems.
     pub max_order: usize,
 
-    /// Newton iteration tolerance (default: 1e-6).
-    ///
-    /// Controls convergence of the Newton solver for implicit equations.
+    /// Error left by the Newton iteration, as a share of the error tolerance
+    /// (default: 1e-3).
     pub newton_tol: f64,
 
     /// Maximum Newton iterations per step (default: 10).
@@ -470,7 +469,7 @@ impl<R: Runtime<DType = DType>> Default for BDFOptions<R> {
     fn default() -> Self {
         Self {
             max_order: 5,
-            newton_tol: 1e-6,
+            newton_tol: 1e-3,
             max_newton_iter: 10,
             numerical_jacobian: true,
             sparse_jacobian: SparseJacobianConfig::default(),
@@ -502,7 +501,8 @@ impl<R: Runtime<DType = DType>> BDFOptions<R> {
 /// Options specific to Radau IIA solver.
 #[derive(Debug, Clone)]
 pub struct RadauOptions<R: Runtime<DType = DType>> {
-    /// Newton iteration tolerance (default: 1e-6).
+    /// Error left by the Newton iteration, as a share of the error tolerance
+    /// (default: 1e-3).
     pub newton_tol: f64,
 
     /// Maximum Newton iterations per step (default: 10).
@@ -522,7 +522,7 @@ pub struct RadauOptions<R: Runtime<DType = DType>> {
 impl<R: Runtime<DType = DType>> Default for RadauOptions<R> {
     fn default() -> Self {
         Self {
-            newton_tol: 1e-6,
+            newton_tol: 1e-3,
             max_newton_iter: 10,
             simplified_newton: true,
             sparse_jacobian: SparseJacobianConfig::default(),
@@ -548,12 +548,13 @@ impl<R: Runtime<DType = DType>> RadauOptions<R> {
 /// Options specific to LSODA solver.
 #[derive(Debug, Clone)]
 pub struct LSODAOptions {
-    /// Number of step rejections before switching to BDF (stiff mode).
+    /// Number of steps in a row held short by stability before switching to BDF
+    /// (stiff mode).
     ///
     /// Default: 3. Lower values switch to stiff mode more aggressively.
     pub stiff_threshold: usize,
 
-    /// Number of successful steps before switching back to Adams.
+    /// Number of steps in a row that Adams could take too before switching back.
     ///
     /// Default: 10. Higher values keep using BDF longer after detecting stiffness.
     pub nonstiff_threshold: usize,
@@ -744,9 +745,8 @@ pub struct DAEOptions<R: Runtime<DType = DType>> {
     /// Maximum iterations for initial condition refinement (default: 20).
     pub max_ic_iter: usize,
 
-    /// Newton iteration tolerance (default: 1e-6).
-    ///
-    /// Controls convergence of Newton solver for implicit BDF equations.
+    /// Error left by the Newton iteration, as a share of the error tolerance
+    /// (default: 1e-3).
     pub newton_tol: f64,
 
     /// Maximum Newton iterations per time step (default: 10).
@@ -782,7 +782,7 @@ impl<R: Runtime<DType = DType>> Default for DAEOptions<R> {
             variable_types: None,
             ic_tol: 1e-10,
             max_ic_iter: 20,
-            newton_tol: 1e-6,
+            newton_tol: 1e-3,
             max_newton_iter: 10,
             max_order: 5,
             exclude_algebraic_from_error: true,
@@ -1202,7 +1202,7 @@ mod tests {
         assert!(opts.variable_types.is_none());
         assert_eq!(opts.ic_tol, 1e-10);
         assert_eq!(opts.max_ic_iter, 20);
-        assert_eq!(opts.newton_tol, 1e-6);
+        assert_eq!(opts.newton_tol, 1e-3);
         assert_eq!(opts.max_order, 5);
         assert!(opts.exclude_algebraic_from_error);
         assert!(!opts.return_yp);

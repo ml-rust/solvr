@@ -117,130 +117,60 @@ pub fn compute_post_order(etree: &[usize], n: usize) -> Vec<usize> {
     post_order
 }
 
-/// Compute column reach sets for sparse LU factorization.
+/// The columns that reach each column when rows are not swapped, and the
+/// patterns of L and U that follow: `(reach, l_col_ptrs, l_row_indices,
+/// u_col_ptrs, u_row_indices)`.
 ///
-/// For each column k, reach[k] contains the indices of prior columns j < k
-/// whose L factor column contributes to column k during the factorization.
-/// The reach is returned in topological order (respecting the elimination tree).
-///
-/// # Arguments
-///
-/// * `n` - Matrix dimension
-/// * `etree` - Elimination tree
-/// * `post_order` - Post-order traversal of elimination tree
-/// * `col_ptrs` - CSC column pointers
-/// * `row_indices` - CSC row indices
+/// Column k of the factors starts with the rows of column k of the matrix.
+/// Every row j < k among them brings in the rows of column j of L, and so on
+/// until nothing new appears. The rows above the diagonal are its reach.
 #[cfg(feature = "sparse")]
-pub fn compute_column_reach(
-    n: usize,
-    etree: &[usize],
-    _post_order: &[usize],
-    col_ptrs: &[i64],
-    row_indices: &[i64],
-) -> Vec<Vec<usize>> {
-    let mut reach = vec![vec![]; n];
-    let mut mark = vec![0usize; n]; // Per-column visited marker
-
-    for col in 0..n {
-        let start = col_ptrs[col] as usize;
-        let end = col_ptrs[col + 1] as usize;
-
-        // For each row index in this column that is above the diagonal
-        for &ri in &row_indices[start..end] {
-            let row = ri as usize;
-            if row >= col {
-                continue;
-            }
-
-            // Walk up the etree from row, marking nodes until we hit
-            // something already marked for this column or reach col
-            let mut j = row;
-            while j < col && mark[j] != col + 1 {
-                reach[col].push(j);
-                mark[j] = col + 1; // mark as visited for column col
-                j = etree[j];
-            }
-        }
-
-        // Sort reach in topological order (ascending is correct for
-        // left-looking LU since lower-numbered columns are processed first)
-        reach[col].sort_unstable();
-    }
-
-    reach
-}
-
-/// Predict L and U nonzero patterns from symbolic analysis.
-///
-/// Returns CSC column pointers and row indices for both L and U factors.
-/// These are upper bounds on the actual fill-in — numeric cancellation may
-/// produce fewer nonzeros.
-///
-/// # Arguments
-///
-/// * `n` - Matrix dimension
-/// * `etree` - Elimination tree
-/// * `reach` - Column reach sets
-/// * `col_ptrs` - CSC column pointers of original matrix
-/// * `row_indices` - CSC row indices of original matrix
-///
-/// # Returns
-///
-/// (l_col_ptrs, l_row_indices, u_col_ptrs, u_row_indices)
-#[cfg(feature = "sparse")]
+#[allow(clippy::type_complexity)]
 pub fn predict_lu_pattern(
     n: usize,
-    _etree: &[usize],
-    reach: &[Vec<usize>],
     col_ptrs: &[i64],
     row_indices: &[i64],
-) -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) {
-    let mut l_col_ptrs = vec![0i64; n + 1];
-    let mut l_row_indices = Vec::new();
-    let mut u_col_ptrs = vec![0i64; n + 1];
-    let mut u_row_indices = Vec::new();
+) -> (Vec<Vec<usize>>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) {
+    let (mut l_col_ptrs, mut u_col_ptrs) = (vec![0i64], vec![0i64]);
+    let (mut l_row_indices, mut u_row_indices) = (Vec::<i64>::new(), Vec::<i64>::new());
+    let mut reach = Vec::with_capacity(n);
+    let mut seen = vec![usize::MAX; n];
 
     for col in 0..n {
-        // U pattern for column col: reach(col) union {col}
-        // These are the rows above diagonal that have nonzeros
-        let u_start = u_row_indices.len();
-        for &j in &reach[col] {
-            u_row_indices.push(j as i64);
-        }
-        u_row_indices.push(col as i64); // diagonal
-        u_col_ptrs[col + 1] = u_row_indices.len() as i64;
+        let mut waiting = vec![col];
+        seen[col] = col;
+        let mut visit = |rows: &[i64], waiting: &mut Vec<usize>| {
+            for &row in rows {
+                if std::mem::replace(&mut seen[row as usize], col) != col {
+                    waiting.push(row as usize);
+                }
+            }
+        };
+        let span = col_ptrs[col] as usize..col_ptrs[col + 1] as usize;
+        visit(&row_indices[span], &mut waiting);
 
-        // L pattern for column col: rows below diagonal in A[:, col]
-        // plus fill-in from the reach
-        let l_start = l_row_indices.len();
-        let mut l_rows = Vec::new();
-
-        // Original entries below diagonal
-        let a_start = col_ptrs[col] as usize;
-        let a_end = col_ptrs[col + 1] as usize;
-        for &ri in &row_indices[a_start..a_end] {
-            let row = ri as usize;
-            if row > col {
-                l_rows.push(row);
+        let (mut above, mut below) = (Vec::new(), Vec::new());
+        while let Some(row) = waiting.pop() {
+            if row < col {
+                above.push(row);
+                let span = l_col_ptrs[row] as usize..l_col_ptrs[row + 1] as usize;
+                visit(&l_row_indices[span], &mut waiting);
+            } else if row > col {
+                below.push(row as i64);
             }
         }
-
-        // Fill-in: for each column j in reach(col), rows in L[:, j] that are > col
-        // contribute to L[:, col]. This is a conservative estimate.
-        // For now, use the original pattern entries — the numeric factorization
-        // handles dynamic fill-in via workspace.
-
-        l_rows.sort_unstable();
-        l_rows.dedup();
-        for row in l_rows {
-            l_row_indices.push(row as i64);
-        }
-        l_col_ptrs[col + 1] = l_row_indices.len() as i64;
-
-        let _ = (u_start, l_start); // suppress unused warnings
+        // Lower columns come first, which is an order the updates allow
+        above.sort_unstable();
+        below.sort_unstable();
+        u_row_indices.extend(above.iter().map(|&row| row as i64));
+        u_row_indices.push(col as i64);
+        l_row_indices.extend(below);
+        u_col_ptrs.push(u_row_indices.len() as i64);
+        l_col_ptrs.push(l_row_indices.len() as i64);
+        reach.push(above);
     }
 
-    (l_col_ptrs, l_row_indices, u_col_ptrs, u_row_indices)
+    (reach, l_col_ptrs, l_row_indices, u_col_ptrs, u_row_indices)
 }
 
 /// Build a complete `LuSymbolic` from a CSC matrix pattern.
@@ -248,8 +178,7 @@ pub fn predict_lu_pattern(
 /// Orchestrates all symbolic analysis phases:
 /// 1. Compute elimination tree
 /// 2. Compute post-order traversal
-/// 3. Compute column reach sets
-/// 4. Predict L/U nonzero patterns
+/// 3. Find the column reach sets and the patterns of L and U
 ///
 /// # Arguments
 ///
@@ -260,9 +189,8 @@ pub fn predict_lu_pattern(
 pub fn compute_lu_symbolic(n: usize, col_ptrs: &[i64], row_indices: &[i64]) -> LuSymbolic {
     let etree = compute_elimination_tree(n, col_ptrs, row_indices);
     let post_order = compute_post_order(&etree, n);
-    let reach = compute_column_reach(n, &etree, &post_order, col_ptrs, row_indices);
-    let (l_col_ptrs, l_row_indices, u_col_ptrs, u_row_indices) =
-        predict_lu_pattern(n, &etree, &reach, col_ptrs, row_indices);
+    let (reach, l_col_ptrs, l_row_indices, u_col_ptrs, u_row_indices) =
+        predict_lu_pattern(n, col_ptrs, row_indices);
 
     LuSymbolic {
         n,
@@ -295,7 +223,7 @@ mod tests {
         let post_order = compute_post_order(&etree, n);
         assert_eq!(post_order.len(), n);
 
-        let reach = compute_column_reach(n, &etree, &post_order, &col_ptrs, &row_indices);
+        let (reach, ..) = predict_lu_pattern(n, &col_ptrs, &row_indices);
         assert!(reach.iter().all(|r| r.is_empty()), "reach = {:?}", reach);
 
         let symbolic = compute_lu_symbolic(n, &col_ptrs, &row_indices);
@@ -358,6 +286,30 @@ mod tests {
         assert!(symbolic.reach[1].contains(&0));
         assert!(symbolic.reach[2].contains(&0));
         assert!(symbolic.reach[3].contains(&0));
+    }
+
+    #[test]
+    fn test_analysis_holds_all_fill() {
+        // Unsymmetric patterns of growing density
+        use numr::algorithm::sparse_linalg::lu::validate_symbolic_pattern;
+        let mut state = 9u64;
+        for case in 0..60 {
+            let n = 1 + case % 20;
+            let (mut col_ptrs, mut row_indices) = (vec![0i64], vec![]);
+            for col in 0..n {
+                for row in 0..n {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    if row == col || (state >> 33) % 10 < 1 + case as u64 / 20 {
+                        row_indices.push(row as i64);
+                    }
+                }
+                col_ptrs.push(row_indices.len() as i64);
+            }
+            let symbolic = compute_lu_symbolic(n, &col_ptrs, &row_indices);
+            validate_symbolic_pattern(&col_ptrs, &row_indices, &symbolic).unwrap();
+        }
     }
 
     #[test]

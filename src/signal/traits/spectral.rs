@@ -2,6 +2,7 @@
 //!
 //! Provides algorithms for power spectral density estimation.
 use crate::DType;
+use crate::common::host_vec;
 
 use numr::error::Result;
 use numr::runtime::Runtime;
@@ -321,8 +322,8 @@ pub struct CsdResult<R: Runtime<DType = DType>> {
 impl<R: Runtime<DType = DType>> CsdResult<R> {
     /// Get magnitude of cross spectral density.
     pub fn magnitude(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = self.pxy_real.to_vec();
-        let im: Vec<f64> = self.pxy_imag.to_vec();
+        let re: Vec<f64> = host_vec(&self.pxy_real)?;
+        let im: Vec<f64> = host_vec(&self.pxy_imag)?;
         let n = re.len();
 
         let mag: Vec<f64> = re
@@ -337,8 +338,8 @@ impl<R: Runtime<DType = DType>> CsdResult<R> {
 
     /// Get phase of cross spectral density in radians.
     pub fn phase(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = self.pxy_real.to_vec();
-        let im: Vec<f64> = self.pxy_imag.to_vec();
+        let re: Vec<f64> = host_vec(&self.pxy_real)?;
+        let im: Vec<f64> = host_vec(&self.pxy_imag)?;
         let n = re.len();
 
         let phase: Vec<f64> = re

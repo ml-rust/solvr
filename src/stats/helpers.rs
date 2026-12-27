@@ -2,9 +2,10 @@
 //!
 //! These helpers work with any numr Runtime (CPU, CUDA, WebGPU).
 
+use crate::common::host_vec;
 use numr::dtype::DType;
 use numr::error::{Error, Result};
-use numr::ops::TensorOps;
+use numr::ops::{ScalarOps, TensorOps};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
@@ -22,11 +23,11 @@ pub fn extract_scalar<R: Runtime<DType = DType>>(t: &Tensor<R>) -> Result<f64> {
     let t = t.contiguous()?;
     match t.dtype() {
         DType::F32 => {
-            let data: Vec<f32> = t.to_vec();
+            let data: Vec<f32> = host_vec(&t)?;
             Ok(data[0] as f64)
         }
         DType::F64 => {
-            let data: Vec<f64> = t.to_vec();
+            let data: Vec<f64> = host_vec(&t)?;
             Ok(data[0])
         }
         dtype => Err(Error::UnsupportedDType {
@@ -36,28 +37,28 @@ pub fn extract_scalar<R: Runtime<DType = DType>>(t: &Tensor<R>) -> Result<f64> {
     }
 }
 
-/// Compute ranks for Spearman correlation (works on any Runtime).
+/// The ranks of the elements of `x`, from 1, on the device. Equal elements
+/// share the mean of the ranks they take up.
 ///
-/// Uses scatter to assign ranks on-device — no GPU↔CPU transfers.
-pub fn compute_ranks<R, C>(client: &C, x: &Tensor<R>) -> Result<Tensor<R>>
+/// Also returns the sum of `t³ - t` over the groups of `t` equal elements, which
+/// corrects the statistics that ranks go into.
+pub fn compute_ranks<R, C>(client: &C, x: &Tensor<R>) -> Result<(Tensor<R>, f64)>
 where
     R: Runtime<DType = DType>,
-    C: TensorOps<R> + RuntimeClient<R>,
+    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let x_contig = x.contiguous()?;
-    let n = x_contig.numel();
-    let device = client.device();
-
-    // argsort gives indices that would sort x
-    let indices = client.argsort(&x_contig, 0, false)?;
-
-    // ranks = 1-based: arange(1, n+1)
-    let ranks_seq = client.arange(1.0, (n + 1) as f64, 1.0, x.dtype())?;
-
-    // Scatter ranks into original positions:
-    // output[indices[i]] = ranks_seq[i] → ranks_seq[i] = i+1
-    let zeros = Tensor::<R>::full_scalar(&[n], x.dtype(), 0.0, device)?;
-    client.scatter(&zeros, 0, &indices, &ranks_seq)
+    let x = x.contiguous()?;
+    let x = x.reshape(&[x.numel()])?;
+    let sorted = client.sort(&x, 0, false)?;
+    // An element equal to t - 1 others stands after `below` and up to `upto`.
+    let below = client.cast(&client.searchsorted(&sorted, &x, false)?, x.dtype())?;
+    let upto = client.cast(&client.searchsorted(&sorted, &x, true)?, x.dtype())?;
+    let ranks = client.mul_scalar(&client.add_scalar(&client.add(&below, &upto)?, 1.0)?, 0.5)?;
+    // Σ over the groups of t³ - t is Σ over their elements of t² - 1.
+    let t = client.sub(&upto, &below)?;
+    let squares = client.sum(&client.mul(&t, &t)?, &[0], false)?;
+    let ties = extract_scalar(&squares)? - x.numel() as f64;
+    Ok((ranks, ties))
 }
 
 /// Compute median of a 1-D tensor on-device (single scalar transfer at end).

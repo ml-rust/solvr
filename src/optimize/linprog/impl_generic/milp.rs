@@ -1,7 +1,9 @@
 //! Tensor-based mixed-integer linear programming via branch-and-bound.
 use crate::DType;
+use crate::common::host_f64;
 
-use super::{TensorLinProgResult, TensorLinearConstraints, simplex_impl};
+use super::TensorLinearConstraints;
+use super::simplex::{TensorLinProgResult, read_bounds, simplex_impl};
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::linprog::LinProgOptions;
 use numr::ops::{CompareOps, ScalarOps, TensorOps};
@@ -57,7 +59,7 @@ where
         });
     }
 
-    let int_data: Vec<f64> = integrality.to_vec();
+    let int_data: Vec<f64> = host_f64(integrality)?;
     if int_data.len() != n {
         return Err(OptimizeError::InvalidInput {
             context: format!(
@@ -69,10 +71,13 @@ where
     }
 
     // Get base bounds
-    let (base_lower, base_upper) = match (&constraints.lower_bounds, &constraints.upper_bounds) {
-        (Some(lb), Some(ub)) => (lb.to_vec(), ub.to_vec()),
-        _ => (vec![0.0; n], vec![f64::INFINITY; n]),
-    };
+    let (mut base_lower, mut base_upper) = read_bounds(constraints, n)?;
+    for ((l, u), &is_int) in base_lower.iter_mut().zip(&mut base_upper).zip(&int_data) {
+        if is_int > 0.5 {
+            *l = (*l - options.int_tol).ceil();
+            *u = (*u + options.int_tol).floor();
+        }
+    }
 
     // Branch-and-bound state
     struct BnBNode {
@@ -90,15 +95,18 @@ where
     let mut best_solution: Option<Vec<f64>> = None;
     let mut best_objective = f64::INFINITY;
     let mut nodes_explored = 0;
+    // Lowest bound among the nodes that the search gave up on.
+    let mut left_open = f64::INFINITY;
+    let mut unbounded = false;
 
     let device = c.device();
 
     while let Some(node) = stack.pop() {
-        nodes_explored += 1;
-
-        if nodes_explored > options.max_nodes {
-            break;
+        if nodes_explored >= options.max_nodes {
+            left_open = left_open.min(node.lower_bound);
+            continue;
         }
+        nodes_explored += 1;
 
         if node.lower_bound >= best_objective - options.gap_tol {
             continue;
@@ -119,12 +127,15 @@ where
 
         // Solve LP relaxation
         let lp_result: TensorLinProgResult<R> =
-            match simplex_impl(client, c, &node_constraints, &options.lp_options) {
-                Ok(r) => r,
-                Err(_) => continue,
-            };
-
+            simplex_impl(client, c, &node_constraints, &options.lp_options)?;
         if !lp_result.success {
+            if lp_result.fun == f64::NEG_INFINITY {
+                unbounded = true;
+                break;
+            }
+            if !lp_result.message.contains("infeasible") {
+                left_open = left_open.min(node.lower_bound);
+            }
             continue;
         }
 
@@ -133,7 +144,7 @@ where
         }
 
         // Extract solution and check integer feasibility
-        let x_data: Vec<f64> = lp_result.x.to_vec();
+        let x_data: Vec<f64> = host_f64(&lp_result.x)?;
 
         let mut is_integer_feasible = true;
         let mut branch_var = None;
@@ -192,7 +203,7 @@ where
     }
 
     match best_solution {
-        Some(x) => {
+        Some(x) if !unbounded => {
             // Round integer variables
             let x_rounded: Vec<f64> = x
                 .iter()
@@ -201,42 +212,53 @@ where
                 .collect();
 
             // Compute objective
-            let c_data: Vec<f64> = c.to_vec();
+            let c_data: Vec<f64> = host_f64(c)?;
             let fun: f64 = x_rounded
                 .iter()
                 .zip(c_data.iter())
                 .map(|(&xi, &ci)| xi * ci)
                 .sum();
 
-            let gap = if best_objective.abs() > 1e-10 {
-                (best_objective - fun).abs() / best_objective.abs()
+            let gap = if left_open < fun {
+                (fun - left_open) / fun.abs().max(1e-10)
             } else {
                 0.0
             };
+            let complete = gap <= options.gap_tol;
 
             let x_tensor = Tensor::<R>::from_slice(&x_rounded, &[n], device)?;
 
             Ok(TensorMilpResult {
                 x: x_tensor,
                 fun,
-                success: true,
+                success: complete,
                 nodes: nodes_explored,
                 gap,
-                message: "Optimal solution found".to_string(),
+                message: if complete {
+                    "Optimal solution found".to_string()
+                } else {
+                    "Search limit reached, a better solution may exist".to_string()
+                },
             })
         }
-        None => {
+        _ => {
             let zeros = vec![0.0; n];
             let x_tensor = Tensor::<R>::from_slice(&zeros, &[n], device)?;
 
             Ok(TensorMilpResult {
                 x: x_tensor,
-                fun: f64::INFINITY,
+                fun: if unbounded {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                },
                 success: false,
                 nodes: nodes_explored,
                 gap: f64::INFINITY,
-                message: if nodes_explored >= options.max_nodes {
-                    "Maximum nodes reached without finding feasible solution".to_string()
+                message: if unbounded {
+                    "Problem is unbounded".to_string()
+                } else if left_open < f64::INFINITY {
+                    "Search limit reached without finding feasible solution".to_string()
                 } else {
                     "No feasible integer solution found".to_string()
                 },

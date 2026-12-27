@@ -2,6 +2,7 @@
 //!
 //! Kabsch algorithm for finding optimal rotation between point sets.
 use crate::DType;
+use crate::common::host_vec;
 
 use crate::spatial::impl_generic::rotation::rotation_from_matrix_impl;
 use crate::spatial::traits::procrustes::ProcrustesResult;
@@ -74,11 +75,11 @@ where
 
     // 5. Handle reflection if needed
     let det = LinearAlgebraAlgorithms::det(client, &r)?;
-    let det_val: Vec<f64> = det.to_vec();
+    let det_val: Vec<f64> = host_vec(&det)?;
 
     if det_val[0] < 0.0 && !reflection {
         // Flip sign of last column of V
-        let v_data: Vec<f64> = v.to_vec();
+        let v_data: Vec<f64> = host_vec(&v)?;
         let mut v_corrected = v_data.clone();
 
         // Flip last column
@@ -96,12 +97,12 @@ where
     // 6. Compute scale if requested
     let scale = if scaling {
         // scale = trace(S) / ||source_centered||^2
-        let s_data: Vec<f64> = s.to_vec();
+        let s_data: Vec<f64> = host_vec(&s)?;
         let trace_s: f64 = s_data.iter().sum();
 
         let source_sq = client.mul(&source_centered, &source_centered)?;
         let source_norm_sq = client.sum(&source_sq, &[0, 1], false)?;
-        let source_norm_sq_val: Vec<f64> = source_norm_sq.to_vec();
+        let source_norm_sq_val: Vec<f64> = host_vec(&source_norm_sq)?;
 
         trace_s / source_norm_sq_val[0]
     } else {
@@ -127,7 +128,7 @@ where
     let diff = client.sub(&transformed, target)?;
     let diff_sq = client.mul(&diff, &diff)?;
     let disparity_tensor = client.sum(&diff_sq, &[0, 1], false)?;
-    let disparity_val: Vec<f64> = disparity_tensor.to_vec();
+    let disparity_val: Vec<f64> = host_vec(&disparity_tensor)?;
     let disparity = disparity_val[0];
 
     Ok(ProcrustesResult {
@@ -177,7 +178,7 @@ where
     let diff = client.sub(&ar, b)?;
     let diff_sq = client.mul(&diff, &diff)?;
     let residual_tensor = client.sum(&diff_sq, &[0, 1], false)?;
-    let residual_val: Vec<f64> = residual_tensor.to_vec();
+    let residual_val: Vec<f64> = host_vec(&residual_tensor)?;
     let residual = residual_val[0].sqrt();
 
     Ok((r, residual))

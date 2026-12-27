@@ -4,6 +4,7 @@
 //! with variable-sized neighborhoods. While GPUs can parallelize comparisons,
 //! the gather/scatter patterns for variable order make this inefficient.
 
+use crate::common::host_vec;
 use crate::signal::traits::extrema::{ExtremaAlgorithms, ExtremaResult, ExtremumMode};
 use numr::error::{Error, Result};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -67,7 +68,11 @@ fn argrel_cpu(
     }
 
     // CPU-specific: extract data for comparison
-    let data: Vec<f64> = x.to_vec();
+    let data: Vec<f64> = host_vec(x)?;
+
+    // Any further neighbor lies outside the signal or, wrapped, repeats one
+    // already compared.
+    let order = order.min(n);
 
     let mut indices = Vec::new();
     let mut values = Vec::new();

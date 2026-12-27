@@ -4,6 +4,9 @@
 //! (optimize, integrate, interpolate, etc.).
 
 pub mod arithmetic;
+pub(crate) mod grid;
+mod host;
 pub mod jacobian;
 
+pub(crate) use host::{host_f64, host_vec, len_1d, tensor_of};
 pub use jacobian::{jacobian_autograd, jvp_autograd};

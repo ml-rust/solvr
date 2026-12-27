@@ -58,7 +58,7 @@ impl ConvMode {
                 let out_len = signal_len.max(kernel_len);
                 (full_len - out_len) / 2
             }
-            ConvMode::Valid => kernel_len - 1,
+            ConvMode::Valid => signal_len.min(kernel_len) - 1,
         }
     }
 

@@ -3,6 +3,7 @@
 //! BallTree construction and query using tensor operations.
 //! Data stays on device throughout all operations.
 
+use crate::common::host_vec;
 use crate::spatial::traits::balltree::{BallTree, BallTreeOptions};
 use crate::spatial::traits::kdtree::{KNNResult, RadiusResult};
 use crate::spatial::{validate_k, validate_points_2d, validate_points_dtype, validate_radius};
@@ -71,8 +72,8 @@ where
         let radius = client.sqrt(&max_dist_sq)?;
 
         // Extract center and radius (small transfers)
-        let center_vec: Vec<f64> = center.to_vec();
-        let radius_vec: Vec<f64> = radius.to_vec();
+        let center_vec: Vec<f64> = host_vec(&center)?;
+        let radius_vec: Vec<f64> = host_vec(&radius)?;
 
         return Ok(BallTree {
             data: points.clone(),
@@ -177,8 +178,8 @@ where
     let radius_tensor = client.sqrt(&max_dist_sq)?;
 
     // Extract center and radius (small transfers)
-    let center_vec: Vec<f64> = center.to_vec();
-    let radius_val: Vec<f64> = radius_tensor.to_vec();
+    let center_vec: Vec<f64> = host_vec(&center)?;
+    let radius_val: Vec<f64> = host_vec(&radius_tensor)?;
     centers.extend_from_slice(&center_vec);
     radii.push(radius_val[0]);
 
@@ -190,7 +191,7 @@ where
         leaf_sizes.push(n as i64);
 
         // Extract leaf indices
-        let indices_vec: Vec<i64> = indices.to_vec();
+        let indices_vec: Vec<i64> = host_vec(indices)?;
         point_indices.extend(indices_vec);
 
         return Ok(current_node);
@@ -203,7 +204,7 @@ where
     let best_dim_tensor = client.argmax(&spreads, 0, false)?; // scalar
 
     // Extract split dimension (small transfer)
-    let best_dim_vec: Vec<i64> = best_dim_tensor.to_vec();
+    let best_dim_vec: Vec<i64> = host_vec(&best_dim_tensor)?;
     let best_dim = best_dim_vec[0] as usize;
 
     // Get values along split dimension

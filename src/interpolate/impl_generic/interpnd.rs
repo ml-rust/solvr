@@ -3,9 +3,11 @@
 //! Uses vectorized operations for batch evaluation on device.
 use crate::DType;
 
+use crate::common::host_vec;
 use crate::interpolate::error::InterpolateResult;
 use crate::interpolate::traits::interpnd::{ExtrapolateMode, InterpNdMethod};
-use numr::ops::{ScalarOps, TensorOps};
+use numr::error::Result;
+use numr::ops::{CompareOps, ScalarOps, TensorOps};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
@@ -32,7 +34,7 @@ pub fn interpnd_evaluate<R, C>(
 ) -> InterpolateResult<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
+    C: TensorOps<R> + ScalarOps<R> + CompareOps<R> + RuntimeClient<R>,
 {
     let xi_shape = xi.shape();
     if xi_shape.len() != 2 {
@@ -95,356 +97,132 @@ where
         shape.push(n);
     }
 
-    // Out-of-bounds queries are clamped to boundary (Error mode behaves like Extrapolate)
-    match method {
-        InterpNdMethod::Nearest => evaluate_nearest_tensor(
-            client,
-            points,
-            values,
-            xi,
-            &shape,
-            n_points,
-            n_dims,
-            extrapolate,
-        ),
-        InterpNdMethod::Linear => evaluate_linear_tensor(
-            client,
-            points,
-            values,
-            xi,
-            &shape,
-            n_points,
-            n_dims,
-            extrapolate,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)] // All parameters necessary for N-D interpolation
-fn evaluate_nearest_tensor<R, C>(
-    client: &C,
-    points: &[&Tensor<R>],
-    values: &Tensor<R>,
-    xi: &Tensor<R>,
-    shape: &[usize],
-    n_points: usize,
-    n_dims: usize,
-    extrapolate: ExtrapolateMode,
-) -> InterpolateResult<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
-{
     let device = client.device();
-    let epsilon = Tensor::<R>::from_slice(&vec![1e-14; n_points], &[n_points], device)?;
-    let half = Tensor::<R>::from_slice(&vec![0.5; n_points], &[n_points], device)?;
-    let ones_f = Tensor::<R>::from_slice(&vec![1.0; n_points], &[n_points], device)?;
-    let zeros_f = Tensor::<R>::from_slice(&vec![0.0; n_points], &[n_points], device)?;
+    let flag = |mask: &Tensor<R>| client.cast(mask, DType::F64);
+    let whole = |value: i64| Tensor::<R>::from_slice(&vec![value; n_points], &[n_points], device);
 
-    // Compute flat indices for nearest neighbor
-    let mut flat_idx_f64 = zeros_f.clone();
-    let mut stride: usize = 1;
-
-    // Row-major: last dimension varies fastest
-    for d in (0..n_dims).rev() {
-        // Extract query coordinates for dimension d
-        let xi_d = extract_column(xi, d, n_points)?;
-
-        // Find interval
-        let indices = client.searchsorted(points[d], &xi_d, false)?;
-        let ones = Tensor::<R>::from_slice(&vec![1i64; n_points], &[n_points], device)?;
-        let n_d = shape[d];
-        let n_d_minus_1 =
-            Tensor::<R>::from_slice(&vec![(n_d - 1) as i64; n_points], &[n_points], device)?;
-
-        let indices_clamped = client.maximum(&client.minimum(&indices, &n_d_minus_1)?, &ones)?;
-        let idx_lo = client.sub(&indices_clamped, &ones)?;
-        let idx_hi = client.minimum(&indices_clamped, &n_d_minus_1)?;
-
-        // Get grid values
-        let x_lo = client.index_select(points[d], 0, &idx_lo)?;
-        let x_hi = client.index_select(points[d], 0, &idx_hi)?;
-
-        // Compute fraction
-        let dx = client.sub(&x_hi, &x_lo)?;
-        let dx_safe = client.add(&dx, &epsilon)?;
-        let frac = client.div(&client.sub(&xi_d, &x_lo)?, &dx_safe)?;
-
-        // Nearest: round fraction to 0 or 1
-        let frac_shifted = client.sub(&frac, &half)?;
-        let frac_shifted_abs = client.abs(&frac_shifted)?;
-        let sum = client.add(&frac_shifted, &frac_shifted_abs)?;
-        let denom = client.add(&client.mul_scalar(&frac_shifted_abs, 2.0)?, &epsilon)?;
-        let offset = client.div(&sum, &denom)?;
-
-        // Create range tensor for index conversion
-        let range_f64: Vec<f64> = (0..n_d).map(|i| i as f64).collect();
-        let range_tensor = Tensor::<R>::from_slice(&range_f64, &[n_d], device)?;
-
-        let idx_lo_f64 = client.index_select(&range_tensor, 0, &idx_lo)?;
-        let idx_hi_f64 = client.index_select(&range_tensor, 0, &idx_hi)?;
-
-        // nearest_idx_f64 = idx_lo_f64 * (1 - offset) + idx_hi_f64 * offset
-        let one_minus_offset = client.sub(&ones_f, &offset)?;
-        let nearest_idx_f64 = client.add(
-            &client.mul(&idx_lo_f64, &one_minus_offset)?,
-            &client.mul(&idx_hi_f64, &offset)?,
+    // Per dimension: the grid point below each query, and how far on it lies as
+    // a fraction of the step to the next one.
+    let mut below = Vec::with_capacity(n_dims);
+    let mut fractions = Vec::with_capacity(n_dims);
+    let mut outside: Option<Tensor<R>> = None;
+    for (d, &grid) in points.iter().enumerate() {
+        let query = extract_column(xi, d, n_points)?;
+        let last = shape[d] - 1;
+        let out = client.maximum(
+            &flag(&client.lt(&query, &grid.narrow(0, 0, 1)?)?)?,
+            &flag(&client.gt(&query, &grid.narrow(0, last, 1)?)?)?,
         )?;
-
-        // Add to flat index
-        let stride_tensor =
-            Tensor::<R>::from_slice(&vec![stride as f64; n_points], &[n_points], device)?;
-        let contribution = client.mul(&nearest_idx_f64, &stride_tensor)?;
-        flat_idx_f64 = client.add(&flat_idx_f64, &contribution)?;
-
-        stride *= n_d;
+        outside = Some(match outside {
+            Some(before) => client.maximum(&before, &out)?,
+            None => out,
+        });
+        if last == 0 {
+            below.push(whole(0)?);
+            fractions.push(Tensor::zeros(&[n_points], DType::F64, device)?);
+            continue;
+        }
+        let above = client.searchsorted(grid, &query, false)?;
+        let above = client.maximum(&client.minimum(&above, &whole(last as i64)?)?, &whole(1)?)?;
+        let low = client.sub(&above, &whole(1)?)?;
+        let x_low = client.index_select(grid, 0, &low)?;
+        let step = client.sub(&client.index_select(grid, 0, &above)?, &x_low)?;
+        fractions.push(client.div(&client.sub(&query, &x_low)?, &step)?);
+        below.push(low);
     }
 
-    // Convert F64 indices to I64
-    let total_size: usize = shape.iter().product();
-    let values_flat = values.reshape(&[total_size])?;
+    let outside = match (extrapolate, outside) {
+        (ExtrapolateMode::Extrapolate, _) | (_, None) => None,
+        (_, outside) => outside,
+    };
+    if let (ExtrapolateMode::Error, Some(outside)) = (extrapolate, &outside)
+        && n_points > 0
+        && host_vec::<f64, R>(outside)?.iter().any(|&o| o > 0.0)
+    {
+        return Err(
+            crate::interpolate::error::InterpolateError::InvalidParameter {
+                parameter: "xi".to_string(),
+                message: "a query point lies outside the grid".to_string(),
+            },
+        );
+    }
 
-    // Use searchsorted for F64 to I64 conversion
-    let half_tensor = Tensor::<R>::from_slice(&vec![0.5; n_points], &[n_points], device)?;
-    let flat_idx_rounded = client.add(&flat_idx_f64, &half_tensor)?;
-
-    let range_f64_flat: Vec<f64> = (0..total_size).map(|i| i as f64 + 0.5).collect();
-    let range_f64_tensor = Tensor::<R>::from_slice(&range_f64_flat, &[total_size], device)?;
-
-    let flat_idx_i64 = client.searchsorted(&range_f64_tensor, &flat_idx_rounded, false)?;
-
-    // Clamp to valid range
-    let zeros_i64 = Tensor::<R>::from_slice(&vec![0i64; n_points], &[n_points], device)?;
-    let max_idx = Tensor::<R>::from_slice(
-        &vec![(total_size - 1) as i64; n_points],
-        &[n_points],
-        device,
-    )?;
-    let flat_idx_clamped = client.maximum(&client.minimum(&flat_idx_i64, &max_idx)?, &zeros_i64)?;
-
-    // Gather values
-    let result = client.index_select(&values_flat, 0, &flat_idx_clamped)?;
-
-    // Handle NaN for out-of-bounds if needed
-    if matches!(extrapolate, ExtrapolateMode::Nan) {
-        let mut in_bounds = ones_f.clone();
+    // The weighted sum over the corners of the cell around each query, or the
+    // one corner nearest to it.
+    let values = values
+        .contiguous()?
+        .reshape(&[shape.iter().product::<usize>()])?;
+    let nearest = matches!(method, InterpNdMethod::Nearest);
+    let mut result: Option<Tensor<R>> = None;
+    for corner in 0..if nearest { 1 } else { 1usize << n_dims } {
+        let mut at = whole(0)?;
+        let mut weight: Option<Tensor<R>> = None;
         for d in 0..n_dims {
-            let xi_d = extract_column(xi, d, n_points)?;
-            let pts = points[d];
-            let n_d = shape[d];
-
-            let zero_idx = Tensor::<R>::from_slice(&vec![0i64; n_points], &[n_points], device)?;
-            let max_idx =
-                Tensor::<R>::from_slice(&vec![(n_d - 1) as i64; n_points], &[n_points], device)?;
-
-            let min_tensor = client.index_select(pts, 0, &zero_idx)?;
-            let max_tensor = client.index_select(pts, 0, &max_idx)?;
-
-            let diff_lo = client.sub(&xi_d, &min_tensor)?;
-            let diff_lo_abs = client.abs(&diff_lo)?;
-            let in_lo = client.div(
-                &client.add(&diff_lo, &diff_lo_abs)?,
-                &client.add(&client.mul_scalar(&diff_lo_abs, 2.0)?, &epsilon)?,
-            )?;
-
-            let diff_hi = client.sub(&max_tensor, &xi_d)?;
-            let diff_hi_abs = client.abs(&diff_hi)?;
-            let in_hi = client.div(
-                &client.add(&diff_hi, &diff_hi_abs)?,
-                &client.add(&client.mul_scalar(&diff_hi_abs, 2.0)?, &epsilon)?,
-            )?;
-
-            in_bounds = client.mul(&in_bounds, &client.mul(&in_lo, &in_hi)?)?;
+            let up = (corner >> d) & 1 == 1;
+            // A dimension of one point has no next one; its fraction is zero.
+            let index = if nearest {
+                let half = Tensor::full_scalar(&[1], DType::F64, 0.5, device)?;
+                let next = client.cast(&client.gt(&fractions[d], &half)?, DType::I64)?;
+                client.add(&below[d], &next)?
+            } else if up && shape[d] > 1 {
+                client.add(&below[d], &whole(1)?)?
+            } else {
+                below[d].clone()
+            };
+            continue_dimension(client, &mut at, shape[d], &index, &whole)?;
+            if !nearest {
+                let part = if up {
+                    fractions[d].clone()
+                } else {
+                    client.add_scalar(&client.neg(&fractions[d])?, 1.0)?
+                };
+                weight = Some(match weight {
+                    Some(before) => client.mul(&before, &part)?,
+                    None => part,
+                });
+            }
         }
-
-        let nan_tensor = Tensor::<R>::from_slice(&vec![f64::NAN; n_points], &[n_points], device)?;
-        let one_minus_bounds = client.sub(&ones_f, &in_bounds)?;
-        return Ok(client.add(
-            &client.mul(&result, &in_bounds)?,
-            &client.mul(&nan_tensor, &one_minus_bounds)?,
-        )?);
+        let mut value = client.index_select(&values, 0, &at)?;
+        if let Some(weight) = &weight {
+            value = client.mul(&value, weight)?;
+        }
+        result = Some(match result {
+            Some(before) => client.add(&before, &value)?,
+            None => value,
+        });
     }
+    let result = result.expect("a cell has at least one corner");
 
-    Ok(result)
+    match (extrapolate, outside) {
+        (ExtrapolateMode::Nan, Some(outside)) => {
+            let nan = Tensor::full_scalar(&[n_points], DType::F64, f64::NAN, device)?;
+            Ok(client.where_cond(&client.cast(&outside, DType::U8)?, &nan, &result)?)
+        }
+        _ => Ok(result),
+    }
 }
 
-#[allow(clippy::too_many_arguments)] // All parameters necessary for N-D interpolation
-fn evaluate_linear_tensor<R, C>(
+/// Row-major indexing, one dimension at a time: `at = at * size + index`.
+fn continue_dimension<R, C>(
     client: &C,
-    points: &[&Tensor<R>],
-    values: &Tensor<R>,
-    xi: &Tensor<R>,
-    shape: &[usize],
-    n_points: usize,
-    n_dims: usize,
-    extrapolate: ExtrapolateMode,
-) -> InterpolateResult<Tensor<R>>
+    at: &mut Tensor<R>,
+    size: usize,
+    index: &Tensor<R>,
+    whole: &impl Fn(i64) -> Result<Tensor<R>>,
+) -> Result<()>
 where
     R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
+    C: TensorOps<R>,
 {
-    let device = client.device();
-    let total_size: usize = shape.iter().product();
-    let values_flat = values.reshape(&[total_size])?;
-    let epsilon = Tensor::<R>::from_slice(&vec![1e-14; n_points], &[n_points], device)?;
-    let ones_f = Tensor::<R>::from_slice(&vec![1.0; n_points], &[n_points], device)?;
-
-    // For each dimension, find interval indices and fractions
-    let mut lo_indices: Vec<Tensor<R>> = Vec::with_capacity(n_dims);
-    let mut fracs: Vec<Tensor<R>> = Vec::with_capacity(n_dims);
-
-    for d in 0..n_dims {
-        // Extract query coordinates for this dimension
-        let xi_d = extract_column(xi, d, n_points)?;
-
-        // Find interval using searchsorted
-        let indices = client.searchsorted(points[d], &xi_d, false)?;
-
-        // Clamp and compute lo index
-        let ones = Tensor::<R>::from_slice(&vec![1i64; n_points], &[n_points], device)?;
-        let n_d = shape[d];
-        let n_d_minus_1 =
-            Tensor::<R>::from_slice(&vec![(n_d - 1) as i64; n_points], &[n_points], device)?;
-
-        let indices_clamped = client.maximum(&client.minimum(&indices, &n_d_minus_1)?, &ones)?;
-        let idx_lo = client.sub(&indices_clamped, &ones)?;
-
-        // Get grid values at lo and hi
-        let x_lo = client.index_select(points[d], 0, &idx_lo)?;
-        let idx_hi = client.minimum(&indices_clamped, &n_d_minus_1)?;
-        let x_hi = client.index_select(points[d], 0, &idx_hi)?;
-
-        // Compute fraction
-        let dx = client.sub(&x_hi, &x_lo)?;
-        let dx_safe = client.add(&dx, &epsilon)?;
-        let frac = client.div(&client.sub(&xi_d, &x_lo)?, &dx_safe)?;
-
-        // Handle extrapolation
-        let frac_clamped = match extrapolate {
-            ExtrapolateMode::Nan => frac.clone(),
-            _ => {
-                let zeros = Tensor::<R>::from_slice(&vec![0.0; n_points], &[n_points], device)?;
-                let ones_frac = Tensor::<R>::from_slice(&vec![1.0; n_points], &[n_points], device)?;
-                client.maximum(&client.minimum(&frac, &ones_frac)?, &zeros)?
-            }
-        };
-
-        lo_indices.push(idx_lo);
-        fracs.push(frac_clamped);
-    }
-
-    // Multilinear interpolation: sum over 2^ndim vertices
-    let n_vertices = 1 << n_dims;
-
-    // Create per-dimension range tensors for I64→F64 conversion
-    let mut dim_ranges: Vec<Tensor<R>> = Vec::with_capacity(n_dims);
-    #[allow(clippy::needless_range_loop)] // Need index to access shape[d]
-    for d in 0..n_dims {
-        let range: Vec<f64> = (0..shape[d]).map(|i| i as f64).collect();
-        dim_ranges.push(Tensor::<R>::from_slice(&range, &[shape[d]], device)?);
-    }
-
-    // Create F64 range for index conversion
-    let range_f64_flat: Vec<f64> = (0..total_size).map(|i| i as f64 + 0.5).collect();
-    let range_f64_tensor = Tensor::<R>::from_slice(&range_f64_flat, &[total_size], device)?;
-
-    // Accumulate weighted sum over all vertices
-    let mut result = Tensor::<R>::from_slice(&vec![0.0; n_points], &[n_points], device)?;
-
-    for vertex in 0..n_vertices {
-        // Compute flat index and weight for this vertex
-        let mut flat_idx_f64 = Tensor::<R>::from_slice(&vec![0.0; n_points], &[n_points], device)?;
-        let mut weight = ones_f.clone();
-        let mut stride: usize = 1;
-
-        for d in (0..n_dims).rev() {
-            let use_hi = (vertex >> d) & 1 == 1;
-
-            // Get idx_lo as F64
-            let idx_lo_f64 = client.index_select(&dim_ranges[d], 0, &lo_indices[d])?;
-
-            // Compute index for this vertex
-            let idx_f64 = if use_hi {
-                let one_tensor =
-                    Tensor::<R>::from_slice(&vec![1.0; n_points], &[n_points], device)?;
-                let max_idx = (shape[d] - 1) as f64;
-                let max_tensor =
-                    Tensor::<R>::from_slice(&vec![max_idx; n_points], &[n_points], device)?;
-                client.minimum(&client.add(&idx_lo_f64, &one_tensor)?, &max_tensor)?
-            } else {
-                idx_lo_f64
-            };
-
-            // Update weight
-            weight = if use_hi {
-                client.mul(&weight, &fracs[d])?
-            } else {
-                client.mul(&weight, &client.sub(&ones_f, &fracs[d])?)?
-            };
-
-            // Add to flat index
-            let stride_tensor =
-                Tensor::<R>::from_slice(&vec![stride as f64; n_points], &[n_points], device)?;
-            flat_idx_f64 = client.add(&flat_idx_f64, &client.mul(&idx_f64, &stride_tensor)?)?;
-
-            stride *= shape[d];
-        }
-
-        // Convert F64 index to I64 using searchsorted
-        let half = Tensor::<R>::from_slice(&vec![0.5; n_points], &[n_points], device)?;
-        let flat_idx_rounded = client.add(&flat_idx_f64, &half)?;
-        let flat_idx_i64 = client.searchsorted(&range_f64_tensor, &flat_idx_rounded, false)?;
-
-        // Clamp
-        let zeros_i64 = Tensor::<R>::from_slice(&vec![0i64; n_points], &[n_points], device)?;
-        let max_idx_i64 = Tensor::<R>::from_slice(
-            &vec![(total_size - 1) as i64; n_points],
-            &[n_points],
-            device,
-        )?;
-        let flat_idx_clamped =
-            client.maximum(&client.minimum(&flat_idx_i64, &max_idx_i64)?, &zeros_i64)?;
-
-        // Gather and accumulate
-        let values_at_vertex = client.index_select(&values_flat, 0, &flat_idx_clamped)?;
-        result = client.add(&result, &client.mul(&values_at_vertex, &weight)?)?;
-    }
-
-    // Handle NaN for extrapolation
-    if matches!(extrapolate, ExtrapolateMode::Nan) {
-        let mut in_bounds = ones_f.clone();
-
-        for frac in fracs.iter() {
-            let in_lo = client.div(
-                &client.add(frac, &client.abs(frac)?)?,
-                &client.add(&client.mul_scalar(&client.abs(frac)?, 2.0)?, &epsilon)?,
-            )?;
-
-            let diff_hi = client.sub(&ones_f, frac)?;
-            let in_hi = client.div(
-                &client.add(&diff_hi, &client.abs(&diff_hi)?)?,
-                &client.add(&client.mul_scalar(&client.abs(&diff_hi)?, 2.0)?, &epsilon)?,
-            )?;
-
-            in_bounds = client.mul(&in_bounds, &client.mul(&in_lo, &in_hi)?)?;
-        }
-
-        let nan_tensor = Tensor::<R>::from_slice(&vec![f64::NAN; n_points], &[n_points], device)?;
-        let one_minus_bounds = client.sub(&ones_f, &in_bounds)?;
-        return Ok(client.add(
-            &client.mul(&result, &in_bounds)?,
-            &client.mul(&nan_tensor, &one_minus_bounds)?,
-        )?);
-    }
-
-    Ok(result)
+    *at = client.add(&client.mul(at, &whole(size as i64)?)?, index)?;
+    Ok(())
 }
 
 fn extract_column<R: Runtime<DType = DType>>(
     xi: &Tensor<R>,
     d: usize,
     n_points: usize,
-) -> Result<Tensor<R>, crate::interpolate::error::InterpolateError> {
+) -> InterpolateResult<Tensor<R>> {
     // Use narrow to get column, then make contiguous before reshape
     let col = xi.narrow(1, d, 1)?;
     let col_contig = col.contiguous()?;

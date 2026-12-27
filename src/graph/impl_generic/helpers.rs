@@ -43,3 +43,33 @@ pub fn validate_node(node: usize, num_nodes: usize, name: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Refuse weights that a priority-queue search cannot use.
+pub fn require_non_negative(weights: &[f64], name: &str) -> Result<()> {
+    match weights.iter().find(|w| **w < 0.0 || w.is_nan()) {
+        Some(w) => Err(Error::InvalidArgument {
+            arg: "graph",
+            reason: format!("{name} needs weights of zero or more, found {w}"),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The error for a graph with a cycle of negative total weight.
+pub fn negative_cycle(name: &str) -> Error {
+    Error::InvalidArgument {
+        arg: "graph",
+        reason: format!("{name}: a cycle has a negative total weight, so no path is shortest"),
+    }
+}
+
+/// An integer with the same order as `x`, for priority queues.
+pub fn order_key(x: f64) -> i64 {
+    let bits = x.to_bits() as i64;
+    bits ^ (((bits >> 63) as u64) >> 1) as i64
+}
+
+/// The number whose [`order_key`] is `key`.
+pub fn from_order_key(key: i64) -> f64 {
+    f64::from_bits((key ^ (((key >> 63) as u64) >> 1) as i64) as u64)
+}

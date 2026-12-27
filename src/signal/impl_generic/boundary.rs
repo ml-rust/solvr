@@ -60,6 +60,12 @@ where
     }
 
     let axis_len = input.shape()[axis_normalized];
+    if axis_len == 0 {
+        return Err(Error::InvalidArgument {
+            arg: "input",
+            reason: format!("axis {axis} is empty"),
+        });
+    }
 
     match mode {
         BoundaryMode::Constant(value) => {
@@ -73,137 +79,53 @@ where
 
             client.pad(input, &padding, value)
         }
-        BoundaryMode::Reflect => {
-            // Reflect: d c b a | a b c d | d c b a (half-sample symmetric)
-            // Take slices from the input, flip them, and concatenate
-            let mut parts: Vec<Tensor<R>> = Vec::new();
-
-            if pad_before > 0 {
-                // Reflect from beginning: take elements [1..min(pad_before+1, axis_len)]
-                let take = pad_before.min(axis_len.saturating_sub(1));
-                if take > 0 {
-                    let slice = input.narrow(axis, 1, take)?;
-                    let flipped = slice.flip(axis)?;
-                    parts.push(flipped);
-                }
-            }
-
-            parts.push(input.contiguous()?);
-
-            if pad_after > 0 {
-                // Reflect from end: take last `pad_after` elements (excluding boundary), flip
-                let take = pad_after.min(axis_len.saturating_sub(1));
-                if take > 0 {
-                    let start = axis_len.saturating_sub(take + 1);
-                    let slice = input.narrow(axis, start, take)?;
-                    let flipped = slice.flip(axis)?;
-                    parts.push(flipped);
-                }
-            }
-
-            // Concatenate along axis
-            if parts.is_empty() {
-                Ok(input.contiguous()?)
-            } else {
-                let refs: Vec<&Tensor<R>> = parts.iter().collect();
-                client.cat(&refs, axis)
-            }
-        }
-        BoundaryMode::Nearest => {
-            // Nearest: a a a a | a b c d | d d d d (edge value repetition)
-            let mut parts: Vec<Tensor<R>> = Vec::new();
-
-            if pad_before > 0 {
-                // Take first element along axis, repeat pad_before times
-                let first = input.narrow(axis, 0, 1)?;
-                let mut repeat_shape = vec![1usize; input.ndim()];
-                repeat_shape[axis_normalized] = pad_before;
-                let repeated = client.repeat(&first, &repeat_shape)?;
-                parts.push(repeated);
-            }
-
-            parts.push(input.contiguous()?);
-
-            if pad_after > 0 {
-                // Take last element along axis, repeat pad_after times
-                let last = input.narrow(axis, axis_len - 1, 1)?;
-                let mut repeat_shape = vec![1usize; input.ndim()];
-                repeat_shape[axis_normalized] = pad_after;
-                let repeated = client.repeat(&last, &repeat_shape)?;
-                parts.push(repeated);
-            }
-
-            if parts.is_empty() {
-                Ok(input.contiguous()?)
-            } else {
-                let refs: Vec<&Tensor<R>> = parts.iter().collect();
-                client.cat(&refs, axis)
-            }
-        }
-        BoundaryMode::Mirror => {
-            // Mirror: d c b | a b c d | c b a (whole-sample symmetric)
-            // Like Reflect but includes the boundary element
-            let mut parts: Vec<Tensor<R>> = Vec::new();
-
-            if pad_before > 0 {
-                let take = pad_before.min(axis_len);
-                if take > 0 {
-                    let slice = input.narrow(axis, 0, take)?;
-                    let flipped = slice.flip(axis)?;
-                    parts.push(flipped);
-                }
-            }
-
-            parts.push(input.contiguous()?);
-
-            if pad_after > 0 {
-                let take = pad_after.min(axis_len);
-                if take > 0 {
-                    let start = axis_len.saturating_sub(take);
-                    let slice = input.narrow(axis, start, take)?;
-                    let flipped = slice.flip(axis)?;
-                    parts.push(flipped);
-                }
-            }
-
-            if parts.is_empty() {
-                Ok(input.contiguous()?)
-            } else {
-                let refs: Vec<&Tensor<R>> = parts.iter().collect();
-                client.cat(&refs, axis)
-            }
-        }
-        BoundaryMode::Wrap => {
-            // Wrap: a b c d | a b c d | a b c d (periodic/circular)
-            let mut parts: Vec<Tensor<R>> = Vec::new();
-
-            if pad_before > 0 {
-                // Take from the end: elements [max(0, len - pad_before)..len]
-                let take = pad_before.min(axis_len);
-                if take > 0 {
-                    let start = axis_len - take;
-                    let slice = input.narrow(axis, start, take)?;
-                    parts.push(slice);
-                }
-            }
-
-            parts.push(input.contiguous()?);
-
-            if pad_after > 0 {
-                // Take from the beginning: elements [0..min(pad_after, len)]
-                let take = pad_after.min(axis_len);
-                if take > 0 {
-                    let slice = input.narrow(axis, 0, take)?;
-                    parts.push(slice);
-                }
-            }
-
-            if parts.is_empty() {
-                Ok(input.contiguous()?)
-            } else {
-                let refs: Vec<&Tensor<R>> = parts.iter().collect();
-                client.cat(&refs, axis)
-            }
+        _ => {
+            // The source index of every padded element, folded back into the axis
+            // as often as the padding needs.
+            let total = pad_before
+                .checked_add(axis_len)
+                .and_then(|t| t.checked_add(pad_after))
+                .filter(|&t| t <= isize::MAX as usize)
+                .ok_or_else(|| Error::InvalidArgument {
+                    arg: "size",
+                    reason: format!("padding by {pad_before} and {pad_after} is too long"),
+                })?;
+            let mut source: Vec<i64> = Vec::new();
+            source
+                .try_reserve_exact(total)
+                .map_err(|_| Error::InvalidArgument {
+                    arg: "size",
+                    reason: format!(
+                        "padding by {pad_before} and {pad_after} does not fit in memory"
+                    ),
+                })?;
+            source.extend(
+                (0..total as isize).map(|i| source_index(i - pad_before as isize, axis_len, mode)),
+            );
+            let index = Tensor::from_slice(&source, &[total], input.device())?;
+            client.index_select(input, axis_normalized, &index)
         }
     }
+}
+
+/// The element of an axis of length `len` that stands at position `i`, which may
+/// lie outside it.
+fn source_index(i: isize, len: usize, mode: BoundaryMode) -> i64 {
+    let n = len as isize;
+    let at = match mode {
+        BoundaryMode::Wrap => i.rem_euclid(n),
+        BoundaryMode::Reflect => {
+            let p = i.rem_euclid(2 * n);
+            p.min(2 * n - 1 - p)
+        }
+        BoundaryMode::Mirror if n > 1 => {
+            let p = i.rem_euclid(2 * n - 2);
+            p.min(2 * n - 2 - p)
+        }
+        // Constant padding never asks for a source element.
+        BoundaryMode::Mirror | BoundaryMode::Nearest | BoundaryMode::Constant(_) => {
+            i.clamp(0, n - 1)
+        }
+    };
+    at as i64
 }

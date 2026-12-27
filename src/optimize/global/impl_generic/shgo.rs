@@ -11,6 +11,10 @@ use numr::tensor::Tensor;
 
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::global::GlobalOptions;
+use crate::optimize::impl_generic::nelder_mead_impl;
+use crate::optimize::minimize::MinimizeOptions;
+use crate::optimize::minimize::impl_generic::helpers::compare_f64_nan_safe;
+use crate::optimize::minimize::impl_generic::utils::tensor_norm;
 
 /// SHGO result type.
 #[derive(Debug, Clone)]
@@ -227,43 +231,43 @@ where
         })
 }
 
-/// Check if a point is already in the list of local minima (within distance threshold).
-fn is_duplicate<R, C>(
+/// Index of a local minimum closer to a point than the threshold.
+fn find_duplicate<R, C>(
     client: &C,
     x_new: &Tensor<R>,
     local_minima: &[(Tensor<R>, f64)],
     threshold: f64,
-) -> OptimizeResult<bool>
+) -> OptimizeResult<Option<usize>>
 where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R>,
 {
-    for (x_existing, _) in local_minima {
+    for (i, (x_existing, _)) in local_minima.iter().enumerate() {
         let diff = client
             .sub(x_new, x_existing)
             .map_err(|e| OptimizeError::NumericalError {
-                message: format!("is_duplicate: diff - {}", e),
+                message: format!("find_duplicate: diff - {}", e),
             })?;
         let diff_sq = client
             .mul(&diff, &diff)
             .map_err(|e| OptimizeError::NumericalError {
-                message: format!("is_duplicate: sq - {}", e),
+                message: format!("find_duplicate: sq - {}", e),
             })?;
         let sum = client
             .sum(&diff_sq, &[0], false)
             .map_err(|e| OptimizeError::NumericalError {
-                message: format!("is_duplicate: sum - {}", e),
+                message: format!("find_duplicate: sum - {}", e),
             })?;
         let dist_sq_val: f64 = sum
             .item::<f64>()
             .map_err(|e| OptimizeError::NumericalError {
-                message: format!("is_duplicate: item - {}", e),
+                message: format!("find_duplicate: item - {}", e),
             })?;
         if dist_sq_val.sqrt() < threshold {
-            return Ok(true);
+            return Ok(Some(i));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// SHGO algorithm: Simplicial Homology Global Optimization.
@@ -361,12 +365,21 @@ where
 
     // Sort candidates by function value (ascending)
     // NaN values are treated as greater than any finite value (worst)
-    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Greater));
+    candidates.sort_by(|a, b| compare_f64_nan_safe(a.1, b.1));
 
     // Refine top-k candidates where k = min(5, n+1)
     let k_refine = 5.min(n + 1);
     let mut local_minima: Vec<(Tensor<R>, f64)> = Vec::new();
-    let duplicate_threshold = 0.1;
+    let widths = client.sub(upper_bounds, lower_bounds)?;
+    let duplicate_threshold = 0.01 * tensor_norm(client, &widths)?;
+    let local = MinimizeOptions {
+        max_iter: 200 * n,
+        f_tol: 1e-10,
+        x_tol: 1e-8,
+        g_tol: 1e-8,
+        eps: 1e-8,
+    };
+    let inside = |x: &Tensor<R>| clamp_to_bounds(client, x, lower_bounds, upper_bounds);
 
     for (x_candidate, _) in candidates.iter().take(k_refine) {
         let (x_refined, fx_refined, nfev_refine) = refine_candidate(
@@ -379,10 +392,28 @@ where
         )?;
 
         nfev += nfev_refine;
+        // Steps along the axes crawl in a slanted valley. A simplex turns with it.
+        let polished = nelder_mead_impl(
+            client,
+            |x: &Tensor<R>| {
+                let x = client.minimum(&client.maximum(x, lower_bounds)?, upper_bounds)?;
+                f(&x)
+            },
+            &x_refined,
+            &local,
+        )?;
+        nfev += polished.nfev;
+        let (x_refined, fx_refined) = if polished.fun < fx_refined {
+            (inside(&polished.x)?, polished.fun)
+        } else {
+            (x_refined, fx_refined)
+        };
 
         // Check if this local minimum is new (not a duplicate)
-        if !is_duplicate(client, &x_refined, &local_minima, duplicate_threshold)? {
-            local_minima.push((x_refined, fx_refined));
+        match find_duplicate(client, &x_refined, &local_minima, duplicate_threshold)? {
+            None => local_minima.push((x_refined, fx_refined)),
+            Some(i) if fx_refined < local_minima[i].1 => local_minima[i] = (x_refined, fx_refined),
+            Some(_) => {}
         }
     }
 
@@ -390,7 +421,7 @@ where
     // NaN values are treated as greater than any finite value (worst)
     let (x_best, best_fun) = local_minima
         .iter()
-        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Greater))
+        .min_by(|a, b| compare_f64_nan_safe(a.1, b.1))
         .map(|(x, fv)| (x.clone(), *fv))
         .unwrap_or_else(|| {
             let best_candidate = &candidates[0];

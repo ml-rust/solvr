@@ -19,7 +19,8 @@ pub struct BSpline<R: Runtime<DType = DType>> {
 /// Boundary condition for B-spline construction.
 #[derive(Debug, Clone, Default)]
 pub enum BSplineBoundary {
-    /// Not-a-knot: default, no additional constraints.
+    /// Not-a-knot: the points next to each end are not knots, so that no other
+    /// condition is needed. Works for every degree; the others need degree 3.
     #[default]
     NotAKnot,
     /// Clamped: first derivative specified at endpoints.

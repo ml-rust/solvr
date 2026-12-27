@@ -30,7 +30,7 @@ pub fn stft_impl<R, C>(
     hop_length: Option<usize>,
     window: Option<&Tensor<R>>,
     center: bool,
-    _normalized: bool,
+    normalized: bool,
 ) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
@@ -96,9 +96,24 @@ where
 
     let freq_bins = n_fft / 2 + 1;
 
+    let norm = if normalized {
+        FftNormalization::Ortho
+    } else {
+        FftNormalization::None
+    };
+
     // Process based on batch size
     if batch_size == 1 {
-        stft_single(client, &padded_signal, win, n_fft, hop, n_frames, freq_bins)
+        stft_single(
+            client,
+            &padded_signal,
+            win,
+            n_fft,
+            hop,
+            n_frames,
+            freq_bins,
+            norm,
+        )
     } else {
         stft_batched(
             client,
@@ -109,6 +124,7 @@ where
             n_frames,
             batch_size,
             freq_bins,
+            norm,
         )
     }
 }
@@ -124,6 +140,7 @@ fn stft_single<R, C>(
     hop: usize,
     n_frames: usize,
     freq_bins: usize,
+    norm: FftNormalization,
 ) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
@@ -162,7 +179,7 @@ where
         let windowed = client.mul(&frame, window)?;
 
         // RFFT to get spectrum (stays on device)
-        let spectrum = client.rfft(&windowed, FftNormalization::None)?;
+        let spectrum = client.rfft(&windowed, norm)?;
 
         // Reshape to [1, freq_bins] for stacking
         let spectrum_2d = spectrum.reshape(&[1, freq_bins])?;
@@ -186,6 +203,7 @@ fn stft_batched<R, C>(
     n_frames: usize,
     batch_size: usize,
     freq_bins: usize,
+    norm: FftNormalization,
 ) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
@@ -226,7 +244,7 @@ where
         let windowed = client.mul(&frames, &window_2d)?;
 
         // RFFT to get spectrum: [batch_size, freq_bins]
-        let spectrum = client.rfft(&windowed, FftNormalization::None)?;
+        let spectrum = client.rfft(&windowed, norm)?;
 
         // Reshape to [batch_size, 1, freq_bins] for stacking
         let spectrum_3d = spectrum.reshape(&[batch_size, 1, freq_bins])?;

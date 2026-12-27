@@ -2,6 +2,7 @@
 //!
 //! Uses numr tensor ops - backend-optimized (SIMD on CPU, kernels on GPU).
 use crate::DType;
+use crate::common::len_1d;
 
 use crate::signal::impl_generic::helpers::{
     DetrendMode, detrend_tensor_impl, extract_segments_impl,
@@ -34,8 +35,8 @@ where
         + UtilityOps<R>
         + RuntimeClient<R>,
 {
-    let nx = x.shape()[0];
-    let ny = y.shape()[0];
+    let nx = len_1d(x, "x")?;
+    let ny = len_1d(y, "y")?;
 
     if nx != ny {
         return Err(Error::InvalidArgument {
@@ -58,9 +59,6 @@ where
     let noverlap = params.noverlap.unwrap_or(nperseg / 2);
     let nfft = params.nfft.unwrap_or(nperseg).max(nperseg);
 
-    // FFT requires power of 2
-    let nfft = nfft.next_power_of_two();
-
     if nperseg > n {
         return Err(Error::InvalidArgument {
             arg: "nperseg",
@@ -70,6 +68,14 @@ where
             ),
         });
     }
+
+    // FFT requires power of 2
+    let nfft = nfft
+        .checked_next_power_of_two()
+        .ok_or_else(|| Error::InvalidArgument {
+            arg: "nfft",
+            reason: format!("an nfft of {nfft} is too large"),
+        })?;
 
     if noverlap >= nperseg {
         return Err(Error::InvalidArgument {

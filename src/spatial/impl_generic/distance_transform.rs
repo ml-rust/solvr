@@ -3,6 +3,8 @@
 //! EDT uses the Felzenszwalb & Huttenlocher separable parabola envelope algorithm.
 //! CDT uses iterative pad+narrow+minimum propagation (fully on-device).
 use crate::DType;
+use crate::common::grid::{earlier_neighbors, neighbor, unravel};
+use crate::common::{host_f64, tensor_of};
 
 use crate::spatial::traits::distance_transform::DistanceTransformMetric;
 use numr::error::{Error, Result};
@@ -32,8 +34,8 @@ where
 {
     match metric {
         DistanceTransformMetric::Euclidean => distance_transform_edt_impl(client, input),
-        DistanceTransformMetric::CityBlock => chamfer_distance_impl(client, input, false),
-        DistanceTransformMetric::Chessboard => chamfer_distance_impl(client, input, true),
+        DistanceTransformMetric::CityBlock => step_distance_impl(input, false),
+        DistanceTransformMetric::Chessboard => step_distance_impl(input, true),
     }
 }
 
@@ -66,7 +68,7 @@ where
     let device = input.device();
 
     // NOTE: CPU transfer required — Felzenszwalb parabola envelope is inherently sequential.
-    let data: Vec<f64> = input.to_vec();
+    let data = host_f64(input)?;
     let inf = 1e18;
     let mut dist_sq: Vec<f64> = data
         .iter()
@@ -101,8 +103,17 @@ where
     }
 
     // Take square root
-    let result: Vec<f64> = dist_sq.iter().map(|&d| d.sqrt()).collect();
-    Tensor::from_slice(&result, &shape, device)
+    let result: Vec<f64> = dist_sq
+        .iter()
+        .map(|&d| {
+            if d < inf / 2.0 {
+                d.sqrt()
+            } else {
+                f64::INFINITY
+            }
+        })
+        .collect();
+    tensor_of(&result, &shape, input.dtype(), device)
 }
 
 /// 1D squared distance transform using parabola envelope (Felzenszwalb & Huttenlocher).
@@ -156,110 +167,47 @@ fn edt_1d_squared(f: &[f64]) -> Vec<f64> {
     d
 }
 
-/// Pad a single axis of a tensor with a constant value.
+/// Steps to the nearest foreground element, moving across faces or, for
+/// `chessboard`, also across corners.
 ///
-/// Uses numr's `pad` which expects PyTorch-style padding: `[last_before, last_after, ...]`.
-fn pad_single_axis<R, C>(
-    client: &C,
-    tensor: &Tensor<R>,
-    axis: usize,
-    before: usize,
-    after: usize,
-    value: f64,
-) -> Result<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: ShapeOps<R> + RuntimeClient<R>,
-{
-    let ndim = tensor.ndim();
-    // PyTorch pad format: pairs from last dim backward
-    // For axis `a` in an ndim tensor, position in padding array = (ndim - 1 - a) * 2
-    let mut padding = vec![0usize; ndim * 2];
-    let pad_idx = (ndim - 1 - axis) * 2;
-    padding[pad_idx] = before;
-    padding[pad_idx + 1] = after;
-    client.pad(tensor, &padding, value)
-}
-
-/// Chamfer distance transform using iterative pad+narrow+minimum propagation.
-///
-/// For each axis, pads with a large value, takes shifted views (left/right neighbors),
-/// adds 1, and takes element-wise minimum. Iterates until convergence.
-/// Fully on-device — no GPU↔CPU transfers except single scalar convergence check.
-fn chamfer_distance_impl<R, C>(
-    client: &C,
+/// A forward and a backward sweep over a host copy settle it; the loop ends with
+/// the first pair of sweeps that changes nothing.
+fn step_distance_impl<R: Runtime<DType = DType>>(
     input: &Tensor<R>,
-    _chessboard: bool,
-) -> Result<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: ScalarOps<R>
-        + BinaryOps<R>
-        + UnaryOps<R>
-        + CompareOps<R>
-        + ConditionalOps<R>
-        + ShapeOps<R>
-        + ReduceOps<R>
-        + UtilityOps<R>
-        + RuntimeClient<R>,
-{
-    let ndim = input.ndim();
-    if ndim == 0 {
+    chessboard: bool,
+) -> Result<Tensor<R>> {
+    let shape = input.shape();
+    if shape.is_empty() {
         return Err(Error::InvalidArgument {
             arg: "input",
-            reason: "chamfer distance requires at least 1D input".to_string(),
+            reason: "distance_transform requires at least 1D input".to_string(),
         });
     }
-
-    let shape = input.shape().to_vec();
-    let total: usize = shape.iter().product();
-    let large = (total + 1) as f64;
-
-    // Build foreground mask: nonzero => true
-    let zero_tensor = Tensor::from_slice(&vec![0.0; total], &shape, input.device())?;
-    let fg_mask = client.ne(input, &zero_tensor)?;
-    let zero = Tensor::from_slice(&vec![0.0; total], &shape, input.device())?;
-    let large_tensor = Tensor::from_slice(&vec![large; total], &shape, input.device())?;
-
-    // Initialize: foreground = 0, background = large
-    let mut dist = client.where_cond(&fg_mask, &zero, &large_tensor)?;
-
-    // Iterate until convergence. For city block distance on an N-D grid,
-    // worst case needs diameter passes, but typically converges in a few.
-    let max_iter = total; // absolute upper bound
-    for _ in 0..max_iter {
-        let prev = dist.clone();
-
-        for (axis, &axis_len) in shape.iter().enumerate() {
-            if axis_len <= 1 {
-                continue;
-            }
-
-            // Pad this axis with `large` on both sides
-            let padded = pad_single_axis(client, &dist, axis, 1, 1, large)?;
-
-            // Left neighbor (shifted view) and right neighbor
-            let left = padded.narrow(axis as isize, 0, axis_len)?;
-            let right = padded.narrow(axis as isize, 2, axis_len)?;
-
-            // neighbor + 1
-            let left_plus1 = client.add_scalar(&left, 1.0)?;
-            let right_plus1 = client.add_scalar(&right, 1.0)?;
-
-            // Take minimum of current, left+1, right+1
-            dist = client.minimum(&dist, &left_plus1)?;
-            dist = client.minimum(&dist, &right_plus1)?;
+    let mut dist: Vec<f64> = host_f64(input)?
+        .into_iter()
+        .map(|v| if v != 0.0 { 0.0 } else { f64::INFINITY })
+        .collect();
+    let offsets = earlier_neighbors(shape.len(), chessboard);
+    let mut position = vec![0usize; shape.len()];
+    let mut relax = |flat: usize, sign: isize, dist: &mut [f64]| {
+        unravel(flat, shape, &mut position);
+        let nearest = offsets
+            .iter()
+            .filter_map(|o| neighbor(&position, o, sign, shape))
+            .map(|other| dist[other] + 1.0)
+            .fold(dist[flat], f64::min);
+        std::mem::replace(&mut dist[flat], nearest) != nearest
+    };
+    loop {
+        let mut changed = false;
+        for flat in 0..dist.len() {
+            changed |= relax(flat, 1, &mut dist);
         }
-
-        // Convergence check — single scalar transfer (acceptable)
-        let diff = client.sub(&dist, &prev)?;
-        let diff_abs = client.abs(&diff)?;
-        let diff_sum = client.sum(&diff_abs, &[], false)?;
-        let val: Vec<f64> = diff_sum.to_vec();
-        if val[0] < 0.5 {
-            break;
+        for flat in (0..dist.len()).rev() {
+            changed |= relax(flat, -1, &mut dist);
+        }
+        if !changed {
+            return tensor_of(&dist, shape, input.dtype(), input.device());
         }
     }
-
-    Ok(dist)
 }

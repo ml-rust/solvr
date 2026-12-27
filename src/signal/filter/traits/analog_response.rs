@@ -5,6 +5,7 @@
 // Allow non-snake_case for `worN` parameter - follows SciPy's naming convention
 #![allow(non_snake_case)]
 use crate::DType;
+use crate::common::host_vec;
 
 use numr::error::Result;
 use numr::runtime::Runtime;
@@ -63,8 +64,8 @@ pub struct FreqsResult<R: Runtime<DType = DType>> {
 impl<R: Runtime<DType = DType>> FreqsResult<R> {
     /// Get magnitude response |H(jω)|.
     pub fn magnitude(&self) -> Result<Tensor<R>> {
-        let h_re: Vec<f64> = self.h_real.to_vec();
-        let h_im: Vec<f64> = self.h_imag.to_vec();
+        let h_re: Vec<f64> = host_vec(&self.h_real)?;
+        let h_im: Vec<f64> = host_vec(&self.h_imag)?;
         let n = h_re.len();
 
         let mag: Vec<f64> = h_re
@@ -79,8 +80,8 @@ impl<R: Runtime<DType = DType>> FreqsResult<R> {
 
     /// Get phase response angle(H(jω)) in radians.
     pub fn phase(&self) -> Result<Tensor<R>> {
-        let h_re: Vec<f64> = self.h_real.to_vec();
-        let h_im: Vec<f64> = self.h_imag.to_vec();
+        let h_re: Vec<f64> = host_vec(&self.h_real)?;
+        let h_im: Vec<f64> = host_vec(&self.h_imag)?;
         let n = h_re.len();
 
         let phase: Vec<f64> = h_re
@@ -95,8 +96,8 @@ impl<R: Runtime<DType = DType>> FreqsResult<R> {
 
     /// Get magnitude response in decibels: 20*log10(|H(jω)|).
     pub fn magnitude_db(&self) -> Result<Tensor<R>> {
-        let h_re: Vec<f64> = self.h_real.to_vec();
-        let h_im: Vec<f64> = self.h_imag.to_vec();
+        let h_re: Vec<f64> = host_vec(&self.h_real)?;
+        let h_im: Vec<f64> = host_vec(&self.h_imag)?;
         let n = h_re.len();
 
         let mag_db: Vec<f64> = h_re

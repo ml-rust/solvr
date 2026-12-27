@@ -36,6 +36,9 @@ pub enum FClusterCriterion {
 }
 
 /// Linkage matrix [n-1, 4]: each row is [id1, id2, distance, count].
+///
+/// The ids 0..n are the points, and row `s` makes cluster `n + s`, the layout
+/// SciPy uses.
 #[derive(Debug, Clone)]
 pub struct LinkageMatrix<R: Runtime<DType = DType>> {
     /// The linkage matrix tensor [n-1, 4].
@@ -61,9 +64,11 @@ pub trait HierarchyAlgorithms<R: Runtime<DType = DType>> {
     ) -> Result<LinkageMatrix<R>>;
 
     /// Cut dendrogram to form flat clusters.
+    ///
+    /// Returns [n] I64 labels, numbered from 0 in order of first appearance.
     fn fcluster(&self, z: &LinkageMatrix<R>, criterion: FClusterCriterion) -> Result<Tensor<R>>;
 
-    /// Cluster data directly (linkage + fcluster).
+    /// Cluster data directly (linkage + fcluster). Returns [n] I64 labels.
     fn fclusterdata(
         &self,
         data: &Tensor<R>,
