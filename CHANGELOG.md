@@ -9,58 +9,59 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 ---
 
-## [Unreleased]
+## [0.8.0] - 2026-12-27
 
 ### Breaking
 
-- Requires the next numr release.
-- `cluster` functions return labels as `I64`, and `linkage` numbers clusters like SciPy: a merge in row `i` makes cluster `n + i`.
-- `FlowResult` has a `total_cost`, and `min_cost_flow` fills in `max_flow`. Add the field where you build one.
-- `linprog` returns one `slack` for each inequality.
-- `griddata` with `Linear` interpolates over triangles. Use the new `InverseDistance` for the former weighting.
-- The heat and wave solvers use the boundary conditions they are given, take `dt` as the longest step and keep every `save_every`-th step. Sides you do not name are held at zero.
-- `newton_tol` of the stiff ODE options is a share of the error tolerance, with a default of 0.001.
+- Requires numr 2.0.
+- Clustering functions now return 64-bit integer labels, and hierarchical clustering numbers merged clusters after the original points to match SciPy.
+- Flow results now include a total cost field, and minimum-cost flow populates the maximum flow field, so update any code that constructs flow results directly.
+- Linear programming now returns one slack value per inequality constraint.
+- Linear scattered interpolation now interpolates over triangles, so select inverse-distance weighting explicitly to keep the previous behavior.
+- Heat and wave solvers now honor the given boundary conditions, treat the step size as the maximum allowed step, keep every configured interval of steps, and hold unnamed sides at zero.
+- The Newton tolerance for stiff ordinary differential equation solvers is now a fraction of the error tolerance with a default of 0.001.
 
 ### Added
 
-- `griddata` accepts `InverseDistance`.
-- `solve_ivp`, `solve_dae` and the symplectic solvers integrate backwards when the time span descends.
+- Scattered data interpolation now supports inverse-distance weighting.
+- Initial-value, differential-algebraic, and symplectic solvers now integrate backwards when the time span runs in descending order.
 
 ### Changed
 
-- Problems without a solution or without a finite minimum are reported in the result of `linprog`, `quadprog`, `milp`, `socp` and `sdp`, where they gave a wrong point or an error.
-- Global searches repeat with the same seed and differ with another.
-- Shortest paths refuse negative weights in `dijkstra` and negative cycles elsewhere.
-- `kruskal` and `friedmanchisquare` correct for ties and refuse data that are all equal.
-- `stft` scales by the window like SciPy, and `istft` undoes it.
-- The `Reflect` boundary of filters repeats the edge value, as SciPy does. Use `Mirror` to leave it out.
-- `interpnd` refuses points outside the grid unless told to extrapolate.
-- `adjoint_sensitivity` integrates backwards with LSODA by default, uses the chosen adjoint method and tolerances, and returns an error when a pass does not reach its end.
-- PDE solvers refuse sources, boundaries and initial values of the wrong length.
-- Poisson problems without a fixed value lose the mean of their source and are zero in the first point.
+- Linear, quadratic, mixed-integer, second-order cone, and semidefinite solvers now report infeasible or unbounded problems in their result instead of returning a wrong point or an error.
+- Global optimizers now reproduce identical runs with the same seed and vary when given a different seed.
+- Shortest-path routines now reject negative edge weights in Dijkstra search and reject negative cycles in algorithms that allow negative weights.
+- Kruskal and Friedman rank tests now apply tie corrections and reject inputs where all values are identical.
+- Short-time Fourier transform now scales by the window to match SciPy, and its inverse undoes that scaling.
+- Reflect boundary handling in filters now repeats the edge value to match SciPy, and mirror boundary handling omits it.
+- N-dimensional grid interpolation now rejects query points outside the grid unless extrapolation is requested.
+- Adjoint sensitivity analysis now integrates backwards with the adaptive switching solver by default, honors the selected method and tolerances, and returns an error if either pass fails to reach its end.
+- Partial differential equation solvers now reject sources, boundary values, and initial fields whose lengths do not match the grid.
+- Poisson problems without fixed boundary values now subtract the mean of the source term and pin the first grid point to zero.
 
 ### Fixed
 
-- `radau`, `bdf` and `lsoda` hold their tolerances on stiff problems and take tens of steps where they took thousands or stopped.
-- `solve_dae` starts from consistent values and keeps its constraints.
-- `solve_bvp` refines its mesh until the residual meets the tolerance.
-- Symplectic solvers end exactly at the end of the time span.
-- Sparse Newton systems are solved correctly when rows must be swapped or new entries appear in the Jacobian.
-- `ODEResultTensor::y_final` returns the last state, where it returned all of them.
-- `DOP853` uses the right coefficients.
-- `simpson` is exact for cubics on an even number of points, and `tanh_sinh` reaches its tolerance at endpoint singularities.
-- `linprog`, `milp`, `quadprog`, `socp`, `sdp`, `slsqp`, `trust_constr`, `cobyla` and `lsq_linear` find the optimum of problems they missed.
-- Poisson, heat and wave solvers meet Neumann and periodic boundaries, and spectral solvers no longer swap the left and right values.
-- Finite elements on triangles accept small and stretched triangles.
-- Cubic splines, B-splines, `interpnd` and Clough-Tocher reproduce the polynomials they should.
-- Rankings, Spearman, Kruskal and Friedman tests handle ties.
-- Several distributions return the right density, distribution function and quantile in their tails and at the edges of their range.
-- Hierarchical clustering, cluster metrics, connected labels and the chessboard distance transform match their definitions.
-- Maximum and minimum cost flows are optimal, and shortest paths are right for graphs with negative edges.
-- `medfilt`, `convolve` with `Valid`, Gaussian derivatives and n-dimensional filters match SciPy at the borders.
-- Rotations convert to and from Euler angles in every order.
-- `solve_sylvester`, `ordschur` and `ordqz` handle complex pairs of eigenvalues.
-- Solvers no longer panic on empty, sliced or mismatched inputs.
+- Stiff ordinary differential equation solvers now maintain their error tolerances and complete difficult problems in far fewer steps without stalling.
+- Differential-algebraic equation solvers now compute consistent initial conditions and preserve algebraic constraints throughout integration.
+- Boundary value solvers now refine the mesh until the residual meets the requested tolerance.
+- Symplectic integrators now finish exactly at the end of the requested time span.
+- Sparse Newton linear solves now succeed when rows must be pivoted or when new nonzero entries appear in the Jacobian.
+- Ordinary differential equation results now return only the final state when requesting the final value instead of the entire trajectory.
+- The eighth-order explicit Runge-Kutta solver now uses the correct tableau coefficients.
+- Simpson quadrature is now exact for cubic polynomials on an even number of points, and hyperbolic tangent-sine quadrature now reaches its tolerance at endpoint singularities.
+- Linear, mixed-integer, quadratic, second-order cone, semidefinite, sequential quadratic, trust-region constrained, derivative-free constrained, and bounded linear least-squares solvers now reach the optimum on problems they previously missed.
+- Poisson, heat, and wave solvers now satisfy Neumann and periodic boundary conditions, and spectral solvers no longer swap left and right boundary values.
+- Triangular finite element assembly now handles small and stretched triangles accurately.
+- Cubic splines, B-splines, n-dimensional interpolation, and Clough-Tocher interpolation now reproduce the polynomials they should.
+- Ranking, Spearman correlation, Kruskal, and Friedman tests now handle tied values correctly.
+- Continuous and discrete distributions now return accurate densities, distribution functions, and quantiles in their tails and at domain boundaries.
+- Hierarchical clustering, cluster quality metrics, connected-component labeling, and chessboard distance transforms now match their definitions.
+- Maximum-flow and minimum-cost flow solvers now find optimal flows, and shortest-path routines now return correct distances and reject negative cycles on graphs with negative edges and large potentials.
+- Median filters, valid-mode convolutions, Gaussian derivatives, and n-dimensional filters now match SciPy at borders.
+- Three-dimensional rotations now convert to and from Euler angles accurately in every axis order.
+- Sylvester and ordered Schur and generalized Schur solvers now handle complex eigenvalue pairs, single-precision inputs, and non-contiguous views without error.
+- Solvers now validate shapes and return errors instead of panicking on empty, sliced, or mismatched inputs.
+- Time-dependent partial differential equation output slicing, shortest-path cycle checks, constrained subproblems, and interpolation bounds checks now reduce unnecessary host memory copies.
 
 ## [0.7.0] - 2026-12-10
 
