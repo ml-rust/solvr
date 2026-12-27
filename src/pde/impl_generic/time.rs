@@ -148,21 +148,32 @@ impl<R: Runtime<DType = DType>> Evolution<'_, R> {
         }
 
         // Keep the steps that the caller asked for, and always the last one.
-        let times = host_f64(&solved.t)?;
-        let states = host_f64(&solved.y)?;
-        let width = states.len() / times.len().max(1);
-        let last = times.len().saturating_sub(1);
-        let kept: Vec<usize> = (0..times.len())
+        let n_times = solved.t.shape().first().copied().unwrap_or(0);
+        let last = n_times.saturating_sub(1);
+        let kept: Vec<usize> = (0..n_times)
             .filter(|&k| k == last || (self.time.save_every > 0 && k % self.time.save_every == 0))
             .collect();
         let solutions = kept
             .iter()
-            .map(|&k| Tensor::from_slice(&states[k * width..][..n], self.dims, device))
+            .map(|&k| {
+                solved
+                    .y
+                    .narrow(0, k, 1)?
+                    .narrow(1, 0, n)?
+                    .reshape(self.dims)?
+                    .contiguous()
+            })
             .collect::<Result<Vec<_>>>()?;
-        let times: Vec<f64> = kept.iter().map(|&k| times[k]).collect();
-        Ok(TimeResult {
-            times: Tensor::from_slice(&times, &[times.len()], device)?,
-            solutions,
-        })
+        let time_slices = kept
+            .iter()
+            .map(|&k| solved.t.narrow(0, k, 1))
+            .collect::<Result<Vec<_>>>()?;
+        let time_refs: Vec<&Tensor<R>> = time_slices.iter().collect();
+        let times = if time_refs.is_empty() {
+            Tensor::<R>::zeros(&[0], solved.t.dtype(), device)?
+        } else {
+            client.cat(&time_refs, 0)?
+        };
+        Ok(TimeResult { times, solutions })
     }
 }

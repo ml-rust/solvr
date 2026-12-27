@@ -74,8 +74,11 @@ where
     // An edge that still shortens a path lies behind a negative cycle.
     for u in 0..n {
         for i in row_ptrs[u] as usize..row_ptrs[u + 1] as usize {
+            if !distances[u].is_finite() {
+                continue;
+            }
             let (old, new) = (distances[col_indices[i] as usize], distances[u] + values[i]);
-            if new < old - 1e-12 * (old.abs() + values[i].abs()) {
+            if old.is_infinite() || new < old - 1e-12 * (old.abs() + values[i].abs()) {
                 return Err(negative_cycle("bellman_ford"));
             }
         }

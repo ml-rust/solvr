@@ -50,7 +50,7 @@ where
                 let weight = values[i];
 
                 let new_h = h[u] + weight;
-                if new_h < h[v] - 1e-12 * weight.abs() {
+                if new_h < h[v] - 1e-12 * (h[v].abs() + weight.abs()) {
                     h[v] = new_h;
                     updated = true;
                 }

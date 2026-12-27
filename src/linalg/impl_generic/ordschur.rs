@@ -393,6 +393,12 @@ where
         + RuntimeClient<R>,
 {
     let shape = s.shape();
+    if shape.len() != 2 || shape[0] != shape[1] {
+        return Err(Error::InvalidArgument {
+            arg: "s",
+            reason: "ordqz requires square matrix".into(),
+        });
+    }
     let n = shape[0];
     if n == 0 {
         return Ok(OrderedQZ {
@@ -404,10 +410,10 @@ where
         });
     }
 
-    let mut s_data = s.to_vec::<f64>();
-    let mut t_data = t.to_vec::<f64>();
-    let mut q_data = q.to_vec::<f64>();
-    let mut z_data = z.to_vec::<f64>();
+    let mut s_data = host_vec::<f64, _>(s)?;
+    let mut t_data = host_vec::<f64, _>(t)?;
+    let mut q_data = host_vec::<f64, _>(q)?;
+    let mut z_data = host_vec::<f64, _>(z)?;
 
     // Identify blocks and selection
     let mut block_sizes = Vec::new();

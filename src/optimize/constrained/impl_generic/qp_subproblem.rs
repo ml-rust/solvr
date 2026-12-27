@@ -1,6 +1,5 @@
 //! QP subproblem of the sequential quadratic programming methods.
 
-use crate::common::host_f64;
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{CompareOps, ScalarOps, TensorOps};
@@ -87,21 +86,22 @@ where
 
     // One more variable in 0..=1 scales the violation, at a high cost:
     // d = 0 with all of it left is always feasible.
-    let column = |values: &[f64]| Tensor::<R>::from_slice(values, &[values.len(), 1], device);
-    let weight = 1e3 * (1.0 + host_f64(g)?.iter().fold(0.0f64, |m, g| m.max(g.abs())));
-    let zeros = vec![0.0; n];
-    let top = client.cat(&[b, &column(&zeros)?], 1)?;
-    let mut corner = zeros.clone();
-    corner.push(weight);
-    let corner = Tensor::<R>::from_slice(&corner, &[1, n + 1], device)?;
+    let g_max = client.max(&client.abs(g)?, &[0], false)?.item::<f64>()?;
+    let weight = 1e3 * (1.0 + g_max);
+    let zeros_col = client.fill(&[n, 1], 0.0, DType::F64)?;
+    let top = client.cat(&[b, &zeros_col], 1)?;
+    let weight_t = Tensor::<R>::from_slice(&[weight], &[1], device)?;
+    let corner = client.cat(
+        &[
+            &client.fill(&[1, n], 0.0, DType::F64)?,
+            &weight_t.reshape(&[1, 1])?,
+        ],
+        1,
+    )?;
     let q = client.cat(&[&top, &corner], 0)?;
-    let weight = Tensor::<R>::from_slice(&[weight], &[1], device)?;
-    let cost = client.cat(&[g, &weight], 0)?;
-    let a_eq = match (a_eq, c_eq) {
-        (Some(a), Some(c)) => {
-            let extra: Vec<f64> = host_f64(c)?.iter().map(|c| -c).collect();
-            Some(client.cat(&[a, &column(&extra)?], 1)?)
-        }
+    let cost = client.cat(&[g, &weight_t], 0)?;
+    let a_eq = match (a_eq, &b_eq) {
+        (Some(a), Some(b)) => Some(client.cat(&[a, &b.unsqueeze(1)?], 1)?),
         _ => None,
     };
     let mut rows = vec![0.0; 2 * (n + 1)];
@@ -109,10 +109,11 @@ where
     rows[2 * n + 1] = -1.0;
     let share = Tensor::<R>::from_slice(&rows, &[2, n + 1], device)?;
     let share_limits = Tensor::<R>::from_slice(&[0.0, -1.0], &[2], device)?;
-    let (a_ineq, b_ineq) = match (a_ineq, c_ineq, &b_ineq) {
-        (Some(a), Some(c), Some(b)) => {
-            let extra: Vec<f64> = host_f64(c)?.iter().map(|c| (-c).max(0.0)).collect();
-            let a = client.cat(&[a, &column(&extra)?], 1)?;
+    let (a_ineq, b_ineq) = match (a_ineq, &b_ineq) {
+        (Some(a), Some(b)) => {
+            let zeros_m = client.fill(&[b.numel()], 0.0, DType::F64)?;
+            let extra = client.maximum(b, &zeros_m)?.unsqueeze(1)?;
+            let a = client.cat(&[a, &extra], 1)?;
             (
                 client.cat(&[&a, &share], 0)?,
                 client.cat(&[b, &share_limits], 0)?,
@@ -139,6 +140,6 @@ where
         d: relaxed.x.narrow(0, 0, n)?.contiguous()?,
         lambda_eq: relaxed.dual_eq,
         lambda_ineq,
-        relaxation: host_f64(&relaxed.x)?[n].clamp(0.0, 1.0),
+        relaxation: relaxed.x.narrow(0, n, 1)?.item::<f64>()?.clamp(0.0, 1.0),
     })
 }
