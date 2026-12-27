@@ -2,14 +2,14 @@
 //!
 //! Window generation for spectral analysis. Uses Tensor operations where possible.
 use crate::DType;
-use crate::common::{host_f64, scalar_f64, tensor_of};
+use crate::common::{host_f64, tensor_of};
 
 use crate::signal::traits::spectral::{PsdScaling, SpectralWindow};
 use crate::window::{
     generate_blackman_f64, generate_hamming_f64, generate_hann_f64, generate_kaiser_f64,
 };
 use numr::error::Result;
-use numr::ops::{ReduceOps, TensorOps};
+use numr::ops::{ComplexOps, ReduceOps, ScalarOps, TensorOps};
 use numr::runtime::Runtime;
 use numr::tensor::Tensor;
 
@@ -42,28 +42,46 @@ pub fn generate_window<R: Runtime<DType = DType>>(
     }
 }
 
-/// The factor that turns the power `|FFT|^2` of a windowed signal into `scaling`.
-pub fn power_scale<R, C>(
+/// Turns the power `|FFT|^2` of a signal windowed by `window` into `scaling`.
+pub fn scale_power<R, C>(
     client: &C,
+    power: &Tensor<R>,
     window: &Tensor<R>,
     fs: f64,
     scaling: PsdScaling,
-) -> Result<f64>
+) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    C: TensorOps<R> + ReduceOps<R>,
+    C: TensorOps<R> + ScalarOps<R> + ReduceOps<R>,
 {
-    Ok(match scaling {
+    let divisor = match scaling {
         PsdScaling::Density => {
-            let squares = client.mul(window, window)?;
-            1.0 / (fs * scalar_f64(&client.sum(&squares, &[0], false)?)?)
+            let squares = client.sum(&client.mul(window, window)?, &[0], true)?;
+            client.mul_scalar(&squares, fs)?
         }
         PsdScaling::Spectrum => {
             // A sine's peak reads its power, whatever the window.
-            let sum = scalar_f64(&client.sum(window, &[0], false)?)?;
-            1.0 / (sum * sum)
+            let sum = client.sum(window, &[0], true)?;
+            client.mul(&sum, &sum)?
         }
-    })
+    };
+    client.div(power, &divisor)
+}
+
+/// The real and imaginary parts of `conj(x) y`, from complex `x` and `y`.
+///
+/// They are real tensors, as WebGPU does not sum complex ones.
+pub fn cross_power<R, C>(client: &C, x: &Tensor<R>, y: &Tensor<R>) -> Result<[Tensor<R>; 2]>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + ComplexOps<R>,
+{
+    let [x_re, x_im] = [client.real(x)?, client.imag(x)?];
+    let [y_re, y_im] = [client.real(y)?, client.imag(y)?];
+    Ok([
+        client.add(&client.mul(&x_re, &y_re)?, &client.mul(&x_im, &y_im)?)?,
+        client.sub(&client.mul(&x_re, &y_im)?, &client.mul(&x_im, &y_re)?)?,
+    ])
 }
 
 /// Per-bin factors that fold a two-sided power spectrum of length `nfft`

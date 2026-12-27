@@ -2,11 +2,12 @@
 //!
 //! Uses numr tensor ops - backend-optimized (SIMD on CPU, kernels on GPU).
 use crate::DType;
+use crate::common::len_1d;
 
 use crate::signal::impl_generic::helpers::{
     DetrendMode, detrend_tensor_impl, extract_segments_impl, power_spectrum_impl,
 };
-use crate::signal::impl_generic::spectral::helpers::generate_window;
+use crate::signal::impl_generic::spectral::helpers::{cross_power, generate_window};
 use crate::signal::traits::spectral::{CoherenceResult, Detrend, WelchParams};
 use numr::algorithm::fft::{FftAlgorithms, FftNormalization};
 use numr::error::{Error, Result};
@@ -37,8 +38,8 @@ where
         + UtilityOps<R>
         + RuntimeClient<R>,
 {
-    let nx = x.shape()[0];
-    let ny = y.shape()[0];
+    let nx = len_1d(x, "x")?;
+    let ny = len_1d(y, "y")?;
 
     if nx != ny {
         return Err(Error::InvalidArgument {
@@ -120,17 +121,15 @@ where
     let pyy_sum = client.sum(&pyy, &[0], false)?;
 
     // Compute Pxy = conj(X) * Y (cross-spectrum)
-    let x_conj = client.conj(&x_fft)?;
-    let pxy_complex = client.mul(&x_conj, &y_fft)?;
-    let pxy_sum = client.sum(&pxy_complex, &[0], false)?;
+    let [pxy_re, pxy_im] = cross_power(client, &x_fft, &y_fft)?;
 
     // Cxy = |Pxy|² / (Pxx * Pyy), as the square of Pxy / (√Pxx * √Pyy). The product of two
     // powers would leave the range of 32 bits for quiet signals.
     let scale = client.mul(&client.sqrt(&pxx_sum)?, &client.sqrt(&pyy_sum)?)?;
     // A bin without power in one signal has no cross power either, and gets 0.
     let scale = client.add_scalar(&scale, f64::from(f32::MIN_POSITIVE))?;
-    let re = client.div(&client.real(&pxy_sum)?, &scale)?;
-    let im = client.div(&client.imag(&pxy_sum)?, &scale)?;
+    let re = client.div(&client.sum(&pxy_re, &[0], false)?, &scale)?;
+    let im = client.div(&client.sum(&pxy_im, &[0], false)?, &scale)?;
     let cxy = client.add(&client.mul(&re, &re)?, &client.mul(&im, &im)?)?;
 
     // Clamp to [0, 1] range

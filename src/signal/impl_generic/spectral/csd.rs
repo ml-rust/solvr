@@ -8,7 +8,8 @@ use crate::signal::impl_generic::helpers::{
     DetrendMode, detrend_tensor_impl, extract_segments_impl,
 };
 use crate::signal::impl_generic::spectral::helpers::{
-    generate_window, onesided_factors, power_scale, two_sided_imag_signs, two_sided_source_bins,
+    cross_power, generate_window, onesided_factors, scale_power, two_sided_imag_signs,
+    two_sided_source_bins,
 };
 use crate::signal::traits::spectral::{CsdResult, Detrend, WelchParams};
 use numr::algorithm::fft::{FftAlgorithms, FftNormalization};
@@ -127,22 +128,13 @@ where
     let x_fft = client.rfft(&x_padded, FftNormalization::None)?;
     let y_fft = client.rfft(&y_padded, FftNormalization::None)?;
 
-    // Cross spectrum: conj(X) * Y
-    let x_conj = client.conj(&x_fft)?;
-    let pxy_complex = client.mul(&x_conj, &y_fft)?;
-
-    // Average across segments (dim 0)
-    let pxy_sum = client.sum(&pxy_complex, &[0], false)?;
-    let pxy_avg = client.div_scalar(&pxy_sum, num_segments as f64)?;
-
-    // Apply scaling
-    let scale = power_scale(client, &window, params.fs, params.scaling)?;
-
-    let pxy_scaled = client.mul_scalar(&pxy_avg, scale)?;
-
-    // Extract real and imaginary parts first (to avoid Complex * F64 tensor issues)
-    let pxy_real_base = client.real(&pxy_scaled)?;
-    let pxy_imag_base = client.imag(&pxy_scaled)?;
+    // Cross spectrum conj(X) * Y, averaged across the segments and scaled.
+    let average = |part: &Tensor<R>| {
+        let mean = client.div_scalar(&client.sum(part, &[0], false)?, num_segments as f64)?;
+        scale_power(client, &mean, &window, params.fs, params.scaling)
+    };
+    let [re, im] = cross_power(client, &x_fft, &y_fft)?;
+    let (pxy_real_base, pxy_imag_base) = (average(&re)?, average(&im)?);
 
     // One-sided: fold the negative frequencies onto the positive bins.
     // Two-sided: mirror the half spectrum into all `nfft` bins, in

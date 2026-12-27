@@ -2,11 +2,11 @@
 //!
 //! Uses numr tensor ops - backend-optimized (SIMD on CPU, kernels on GPU).
 use crate::DType;
-use crate::common::tensor_of;
+use crate::common::{len_1d, tensor_of};
 
 use crate::signal::impl_generic::helpers::{DetrendMode, detrend_tensor_impl, power_spectrum_impl};
 use crate::signal::impl_generic::spectral::helpers::{
-    generate_window, onesided_factors, power_scale, two_sided_source_bins,
+    generate_window, onesided_factors, scale_power, two_sided_source_bins,
 };
 use crate::signal::traits::spectral::{Detrend, PeriodogramParams, PeriodogramResult};
 use numr::algorithm::fft::{FftAlgorithms, FftNormalization};
@@ -34,7 +34,7 @@ where
         + UtilityOps<R>
         + RuntimeClient<R>,
 {
-    let n = x.shape()[0];
+    let n = len_1d(x, "x")?;
 
     if n == 0 {
         return Err(Error::InvalidArgument {
@@ -76,9 +76,7 @@ where
     let power = power_spectrum_impl(client, &fft_result)?;
 
     // Apply scaling
-    let scale = power_scale(client, &window, params.fs, params.scaling)?;
-
-    let psd_scaled = client.mul_scalar(&power, scale)?;
+    let psd_scaled = scale_power(client, &power, &window, params.fs, params.scaling)?;
 
     // One-sided: fold the negative frequencies onto the positive bins.
     // Two-sided: mirror the half spectrum into all `nfft` bins, in
