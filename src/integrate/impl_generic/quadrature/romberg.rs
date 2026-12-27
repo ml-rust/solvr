@@ -1,5 +1,6 @@
 //! Romberg integration using Richardson extrapolation.
 use crate::DType;
+use crate::common::host_vec;
 
 use numr::error::{Error, Result};
 use numr::ops::TensorOps;
@@ -49,7 +50,7 @@ where
     // Initial trapezoidal estimate (1 interval) - batch evaluate endpoints
     let endpoints = Tensor::<R>::from_slice(&[a, b], &[2], client.device())?;
     let f_endpoints = f(&endpoints)?;
-    let f_ab: Vec<f64> = f_endpoints.to_vec();
+    let f_ab: Vec<f64> = host_vec(&f_endpoints)?;
     neval += 2;
 
     r_prev[0] = h * (f_ab[0] + f_ab[1]) / 2.0;
@@ -74,7 +75,7 @@ where
         let x_tensor =
             Tensor::<R>::from_slice(&new_points, &[num_new_points as usize], client.device())?;
         let f_values = f(&x_tensor)?;
-        let f_data: Vec<f64> = f_values.to_vec();
+        let f_data: Vec<f64> = host_vec(&f_values)?;
 
         // Sum the function values
         let sum: f64 = f_data.iter().sum();

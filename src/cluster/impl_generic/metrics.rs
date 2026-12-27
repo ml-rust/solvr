@@ -2,14 +2,16 @@
 
 use crate::cluster::traits::metrics::HCVScore;
 use crate::cluster::validation::{validate_cluster_dtype, validate_data_2d, validate_labels};
+use crate::common::host_vec;
 use numr::dtype::DType;
-use numr::error::Result;
+use numr::error::{Error, Result};
 use numr::ops::{
     CompareOps, ConditionalOps, DistanceMetric, DistanceOps, IndexingOps, ReduceOps, ScalarOps,
     ShapeOps, TensorOps, TypeConversionOps, UnaryOps, UtilityOps,
 };
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
+use std::collections::BTreeMap;
 
 /// Compute per-sample silhouette coefficients.
 pub fn silhouette_samples_impl<R, C>(
@@ -41,66 +43,67 @@ where
     let dtype = data.dtype();
     let device = data.device();
 
+    let (labels, k) = compact_labels(labels, n)?;
+    if k < 2 {
+        return Err(Error::InvalidArgument {
+            arg: "labels",
+            reason: "the silhouette needs at least 2 clusters".to_string(),
+        });
+    }
+
     // Pairwise distance matrix [n, n]
     let dists = client.cdist(data, data, metric)?;
 
-    // labels as float [n]
-    let labels_f = client.cast(labels, dtype)?;
+    // member[i, c] = 1 when point i is in cluster c
+    let labels_f = client.cast(&labels, dtype)?.reshape(&[n, 1])?;
+    let clusters = client.arange(0.0, k as f64, 1.0, dtype)?.reshape(&[1, k])?;
+    let member = client.eq(&labels_f, &clusters)?;
+    let counts = client.sum(&member, &[0], true)?; // [1, k]
+    let sums = client.matmul(&dists, &member)?; // [n, k] distance to every cluster
 
-    // same_cluster[i,j] = (labels[i] == labels[j])
-    let labels_row = labels_f.unsqueeze(1)?; // [n, 1]
-    let labels_col = labels_f.unsqueeze(0)?; // [1, n]
-    let same_f = client.eq(&labels_row, &labels_col)?; // [n, n] F64 0/1
+    // a_i: mean distance to the rest of its own cluster
+    let own_sum = client.sum(&client.mul(&sums, &member)?, &[1], false)?;
+    let own_count = client.sum(&client.mul(&member, &counts)?, &[1], false)?;
+    let ones = Tensor::<R>::ones(&[n], dtype, device)?;
+    let others = client.maximum(&client.sub_scalar(&own_count, 1.0)?, &ones)?;
+    let a_i = client.div(&own_sum, &others)?;
 
-    // a_i: mean intra-cluster distance (exclude self)
-    // sum of distances to same-cluster points
-    let dist_same = client.mul(&dists, &same_f)?; // zero out different cluster
-    let sum_same = client.sum(&dist_same, &[1], false)?; // [n]
-    // count of same-cluster (including self) minus 1
-    let count_same = client.sum(&same_f, &[1], false)?; // [n]
-    let count_same_excl = client.sub_scalar(&count_same, 1.0)?;
-    let count_safe = client.maximum(&count_same_excl, &Tensor::<R>::ones(&[n], dtype, device)?)?;
-    let a_i = client.div(&sum_same, &count_safe)?; // [n]
+    // b_i: mean distance to the nearest other cluster
+    let inf = Tensor::<R>::full_scalar(&[n, k], dtype, f64::INFINITY, device)?;
+    let means = client.where_cond(&member, &inf, &client.div(&sums, &counts)?)?;
+    let b_i = client.min(&means, &[1], false)?;
 
-    // b_i: min mean distance to any other cluster
-    // For each unique cluster k, compute mean distance from each point to cluster k
-    // then for points NOT in k, track the minimum such mean
-    let max_label: f64 = client.max(&labels_f, &[0], false)?.item()?;
-    let n_clusters = (max_label as usize) + 1;
-
-    let inf_tensor = Tensor::<R>::full_scalar(&[n], dtype, f64::INFINITY, device)?;
-    let mut b_i = inf_tensor;
-
-    for k in 0..n_clusters {
-        let k_tensor = Tensor::<R>::full_scalar(&[1], dtype, k as f64, device)?;
-        // mask_k[j] = (labels[j] == k) → [1, n] for broadcasting
-        let mask_k = client.eq(&labels_col, &k_tensor)?; // [1, n]
-        let mask_k_f = client.cast(&mask_k, dtype)?; // [1, n]
-
-        // sum of distances from each point i to points in cluster k
-        let dist_to_k = client.mul(&dists, &mask_k_f)?; // [n, n]
-        let sum_to_k = client.sum(&dist_to_k, &[1], false)?; // [n]
-        let count_k = client.sum(&mask_k_f, &[1], false)?; // [n] (same value repeated)
-        let count_k_safe = client.maximum(&count_k, &Tensor::<R>::ones(&[n], dtype, device)?)?;
-        let mean_to_k = client.div(&sum_to_k, &count_k_safe)?; // [n]
-
-        // Only consider for points NOT in cluster k
-        let in_k = client.eq(
-            &labels_f,
-            &Tensor::<R>::full_scalar(&[1], dtype, k as f64, device)?,
-        )?;
-        // Set in-cluster points to infinity so they don't affect minimum
-        let inf_n = Tensor::<R>::full_scalar(&[n], dtype, f64::INFINITY, device)?;
-        let mean_to_k = client.where_cond(&in_k, &inf_n, &mean_to_k)?;
-
-        b_i = client.minimum(&b_i, &mean_to_k)?;
-    }
-
-    // s_i = (b_i - a_i) / max(a_i, b_i)
-    let num = client.sub(&b_i, &a_i)?;
+    // s_i = (b_i - a_i) / max(a_i, b_i), and 0 for a cluster of one
     let den = client.maximum(&a_i, &b_i)?;
-    let den_safe = client.maximum(&den, &Tensor::<R>::full_scalar(&[n], dtype, 1e-10, device)?)?;
-    client.div(&num, &den_safe)
+    let tiny = Tensor::<R>::full_scalar(&[n], dtype, 1e-30, device)?;
+    let score = client.div(&client.sub(&b_i, &a_i)?, &client.maximum(&den, &tiny)?)?;
+    client.mul(&score, &client.gt(&own_count, &ones)?)
+}
+
+/// `labels` numbered 0..k without gaps, in increasing order of the original
+/// labels, and k.
+fn compact_labels<R: Runtime<DType = DType>>(
+    labels: &Tensor<R>,
+    n: usize,
+) -> Result<(Tensor<R>, usize)> {
+    let (compact, k) = compact(labels, n)?;
+    Ok((Tensor::from_slice(&compact, &[n], labels.device())?, k))
+}
+
+fn compact<R: Runtime<DType = DType>>(labels: &Tensor<R>, n: usize) -> Result<(Vec<i64>, usize)> {
+    let labels: Vec<i64> = host_vec(labels)?;
+    if labels.len() != n {
+        return Err(Error::ShapeMismatch {
+            expected: vec![n],
+            got: vec![labels.len()],
+        });
+    }
+    let mut numbers: BTreeMap<i64, i64> = labels.iter().map(|&l| (l, 0)).collect();
+    for (number, slot) in numbers.values_mut().enumerate() {
+        *slot = number as i64;
+    }
+    let compact = labels.iter().map(|l| numbers[l]).collect();
+    Ok((compact, numbers.len()))
 }
 
 /// Mean silhouette coefficient (scalar).
@@ -159,9 +162,8 @@ where
     let dtype = data.dtype();
     let device = data.device();
 
-    let labels_f = client.cast(labels, dtype)?;
-    let max_label: f64 = client.max(&labels_f, &[0], false)?.item()?;
-    let k = (max_label as usize) + 1;
+    let (labels, k) = compact_labels(labels, n)?;
+    let labels = &labels;
 
     if k <= 1 || n <= k {
         return Tensor::<R>::full_scalar(&[], dtype, 0.0, device);
@@ -237,9 +239,8 @@ where
     let dtype = data.dtype();
     let device = data.device();
 
-    let labels_f = client.cast(labels, dtype)?;
-    let max_label: f64 = client.max(&labels_f, &[0], false)?.item()?;
-    let k = (max_label as usize) + 1;
+    let (labels, k) = compact_labels(labels, n)?;
+    let labels = &labels;
 
     if k <= 1 {
         return Tensor::<R>::full_scalar(&[], dtype, 0.0, device);
@@ -309,309 +310,157 @@ where
     client.mean(&max_r, &[0], false)
 }
 
-/// Build contingency matrix from two label vectors.
-/// Returns (contingency [n_true, n_pred], n_true, n_pred).
-fn contingency_matrix<R, C>(
-    client: &C,
-    labels_true: &Tensor<R>,
-    labels_pred: &Tensor<R>,
-) -> Result<(Tensor<R>, usize, usize)>
-where
-    R: Runtime<DType = DType>,
-    C: ReduceOps<R>
-        + ScalarOps<R>
-        + TensorOps<R>
-        + CompareOps<R>
-        + ConditionalOps<R>
-        + ShapeOps<R>
-        + UnaryOps<R>
-        + UtilityOps<R>
-        + IndexingOps<R>
-        + TypeConversionOps<R>
-        + RuntimeClient<R>,
-{
-    let dtype = DType::F64;
-    let device = labels_true.device();
-    let n = labels_true.shape()[0];
+/// How often each pair of labels occurs together, and how often each on its own.
+struct Contingency {
+    n: usize,
+    pairs: BTreeMap<(usize, usize), usize>,
+    by_true: Vec<usize>,
+    by_pred: Vec<usize>,
+}
 
-    let true_f = client.cast(labels_true, dtype)?;
-    let pred_f = client.cast(labels_pred, dtype)?;
-    let max_true: f64 = client.max(&true_f, &[0], false)?.item()?;
-    let max_pred: f64 = client.max(&pred_f, &[0], false)?.item()?;
-    let n_true = (max_true as usize) + 1;
-    let n_pred = (max_pred as usize) + 1;
+impl Contingency {
+    fn new<R: Runtime<DType = DType>>(
+        labels_true: &Tensor<R>,
+        labels_pred: &Tensor<R>,
+        op: &'static str,
+    ) -> Result<Self> {
+        validate_labels(labels_true.shape(), labels_true.dtype(), op)?;
+        validate_labels(labels_pred.shape(), labels_pred.dtype(), op)?;
+        let n = labels_true.shape()[0];
+        if n == 0 {
+            return Err(Error::InvalidArgument {
+                arg: "labels",
+                reason: format!("{op} requires at least 1 label"),
+            });
+        }
+        let (truth, n_true) = compact(labels_true, n)?;
+        let (pred, n_pred) = compact(labels_pred, n)?;
+        let mut table = Self {
+            n,
+            pairs: BTreeMap::new(),
+            by_true: vec![0; n_true],
+            by_pred: vec![0; n_pred],
+        };
+        for (&t, &p) in truth.iter().zip(&pred) {
+            let (t, p) = (t as usize, p as usize);
+            *table.pairs.entry((t, p)).or_default() += 1;
+            table.by_true[t] += 1;
+            table.by_pred[p] += 1;
+        }
+        Ok(table)
+    }
 
-    // Build contingency: for each (t, p) pair, count occurrences
-    // Encode as flat index: flat = labels_true * n_pred + labels_pred
-    let true_scaled = client.mul_scalar(&true_f, n_pred as f64)?;
-    let flat_idx = client.add(&true_scaled, &pred_f)?;
-    let flat_idx_i64 = client.cast(&flat_idx, DType::I64)?;
-    let ones = Tensor::<R>::ones(&[n], dtype, device)?;
-    let contingency_flat = client.bincount(&flat_idx_i64, Some(&ones), n_true * n_pred)?;
-    let contingency = contingency_flat.reshape(&[n_true, n_pred])?;
+    /// The entropy of a labelling with these cluster sizes.
+    fn entropy(&self, sizes: &[usize]) -> f64 {
+        let n = self.n as f64;
+        -sizes
+            .iter()
+            .map(|&c| c as f64 / n)
+            .map(|p| p * p.ln())
+            .sum::<f64>()
+    }
 
-    Ok((contingency, n_true, n_pred))
+    /// The mutual information of the two labellings.
+    fn mutual_information(&self) -> f64 {
+        let n = self.n as f64;
+        let mi: f64 = self
+            .pairs
+            .iter()
+            .map(|(&(t, p), &c)| {
+                let c = c as f64;
+                let expected = self.by_true[t] as f64 * self.by_pred[p] as f64 / n;
+                c / n * (c / expected).ln()
+            })
+            .sum();
+        mi.max(0.0)
+    }
+}
+
+fn pairs_of(count: usize) -> f64 {
+    count as f64 * (count as f64 - 1.0) / 2.0
+}
+
+fn scalar<R: Runtime<DType = DType>>(value: f64, like: &Tensor<R>) -> Result<Tensor<R>> {
+    Tensor::full_scalar(&[], DType::F64, value, like.device())
 }
 
 /// Adjusted Rand Index.
 pub fn adjusted_rand_score_impl<R, C>(
-    client: &C,
+    _client: &C,
     labels_true: &Tensor<R>,
     labels_pred: &Tensor<R>,
 ) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    C: ReduceOps<R>
-        + ScalarOps<R>
-        + TensorOps<R>
-        + CompareOps<R>
-        + ConditionalOps<R>
-        + ShapeOps<R>
-        + UnaryOps<R>
-        + UtilityOps<R>
-        + IndexingOps<R>
-        + TypeConversionOps<R>
-        + RuntimeClient<R>,
+    C: RuntimeClient<R>,
 {
-    let dtype = DType::F64;
-    let device = labels_true.device();
-
-    let (contingency, _n_true, _n_pred) = contingency_matrix(client, labels_true, labels_pred)?;
-
-    // n_ij choose 2 = n_ij * (n_ij - 1) / 2
-    let c_minus_1 = client.sub_scalar(&contingency, 1.0)?;
-    let comb_all = client.mul(&contingency, &c_minus_1)?;
-    let comb_all = client.div_scalar(&comb_all, 2.0)?;
-    let sum_comb = client.sum(&comb_all, &[0, 1], false)?; // sum of C(n_ij, 2)
-
-    // Row sums (a_i) and col sums (b_j)
-    let a = client.sum(&contingency, &[1], false)?; // [n_true]
-    let b = client.sum(&contingency, &[0], false)?; // [n_pred]
-
-    // C(a_i, 2) and C(b_j, 2)
-    let a_minus_1 = client.sub_scalar(&a, 1.0)?;
-    let comb_a = client.div_scalar(&client.mul(&a, &a_minus_1)?, 2.0)?;
-    let sum_comb_a = client.sum(&comb_a, &[0], false)?;
-
-    let b_minus_1 = client.sub_scalar(&b, 1.0)?;
-    let comb_b = client.div_scalar(&client.mul(&b, &b_minus_1)?, 2.0)?;
-    let sum_comb_b = client.sum(&comb_b, &[0], false)?;
-
-    // n choose 2
-    let n_f: f64 = labels_true.shape()[0] as f64;
-    let n_comb = n_f * (n_f - 1.0) / 2.0;
-    let n_comb_t = Tensor::<R>::full_scalar(&[], dtype, n_comb, device)?;
-
-    // Expected = sum_comb_a * sum_comb_b / n_comb
-    let expected = client.div(&client.mul(&sum_comb_a, &sum_comb_b)?, &n_comb_t)?;
-
-    // max_index = (sum_comb_a + sum_comb_b) / 2
-    let max_index = client.div_scalar(&client.add(&sum_comb_a, &sum_comb_b)?, 2.0)?;
-
-    // ARI = (sum_comb - expected) / (max_index - expected)
-    let numerator = client.sub(&sum_comb, &expected)?;
-    let denominator = client.sub(&max_index, &expected)?;
-    // Handle edge case: denominator == 0 → ARI = 0
-    let denom_safe = client.maximum(
-        &client.abs(&denominator)?,
-        &Tensor::<R>::full_scalar(&[], dtype, 1e-15, device)?,
-    )?;
-    // Preserve sign
-    let sign = client.div(&denominator, &denom_safe)?;
-    let denom_with_sign = client.mul(&denom_safe, &sign)?;
-    client.div(&numerator, &denom_with_sign)
-}
-
-/// Entropy of a label distribution from counts.
-fn entropy_from_counts<R, C>(client: &C, counts: &Tensor<R>, n: f64) -> Result<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: ReduceOps<R>
-        + ScalarOps<R>
-        + TensorOps<R>
-        + CompareOps<R>
-        + ConditionalOps<R>
-        + UnaryOps<R>
-        + RuntimeClient<R>,
-{
-    let dtype = counts.dtype();
-    let device = counts.device();
-    let n_t = Tensor::<R>::full_scalar(&[1], dtype, n, device)?;
-
-    // p = counts / n, H = -sum(p * log(p)) for p > 0
-    let p = client.div(counts, &n_t)?;
-    let zero = Tensor::<R>::zeros(&[1], dtype, device)?;
-    let mask = client.gt(&p, &zero)?;
-    let safe_p = client.maximum(&p, &Tensor::<R>::full_scalar(&[1], dtype, 1e-15, device)?)?;
-    let log_p = client.log(&safe_p)?;
-    let p_log_p = client.mul(&p, &log_p)?;
-    let masked = client.where_cond(&mask, &p_log_p, &zero)?;
-    let neg_sum = client.sum(&masked, &[0], false)?;
-    client.mul_scalar(&neg_sum, -1.0)
+    let table = Contingency::new(labels_true, labels_pred, "adjusted_rand_score")?;
+    let together: f64 = table.pairs.values().map(|&c| pairs_of(c)).sum();
+    let in_true: f64 = table.by_true.iter().map(|&c| pairs_of(c)).sum();
+    let in_pred: f64 = table.by_pred.iter().map(|&c| pairs_of(c)).sum();
+    // Labellings that agree on every pair score 1, also when neither splits
+    // anything, where the ratio below is 0 / 0.
+    let score = if together == in_true && together == in_pred {
+        1.0
+    } else {
+        let expected = in_true * in_pred / pairs_of(table.n);
+        (together - expected) / ((in_true + in_pred) / 2.0 - expected)
+    };
+    scalar(score, labels_true)
 }
 
 /// Normalized Mutual Information.
 pub fn normalized_mutual_info_score_impl<R, C>(
-    client: &C,
+    _client: &C,
     labels_true: &Tensor<R>,
     labels_pred: &Tensor<R>,
 ) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    C: ReduceOps<R>
-        + ScalarOps<R>
-        + TensorOps<R>
-        + CompareOps<R>
-        + ConditionalOps<R>
-        + ShapeOps<R>
-        + UnaryOps<R>
-        + UtilityOps<R>
-        + IndexingOps<R>
-        + TypeConversionOps<R>
-        + RuntimeClient<R>,
+    C: RuntimeClient<R>,
 {
-    let dtype = DType::F64;
-    let device = labels_true.device();
-    let n = labels_true.shape()[0] as f64;
-
-    let (contingency, _n_true, _n_pred) = contingency_matrix(client, labels_true, labels_pred)?;
-
-    let a = client.sum(&contingency, &[1], false)?; // [n_true]
-    let b = client.sum(&contingency, &[0], false)?; // [n_pred]
-
-    let h_true = entropy_from_counts(client, &a, n)?;
-    let h_pred = entropy_from_counts(client, &b, n)?;
-
-    // MI = sum_{ij} (n_ij/n) * log(n * n_ij / (a_i * b_j))
-    // Only for n_ij > 0
-    let n_t = Tensor::<R>::full_scalar(&[1], dtype, n, device)?;
-    let zero = Tensor::<R>::zeros(&[1], dtype, device)?;
-    let mask = client.gt(&contingency, &zero)?;
-
-    // outer product a_i * b_j
-    let a_col = a.unsqueeze(1)?;
-    let b_row = b.unsqueeze(0)?;
-    let outer = client.mul(&a_col, &b_row)?;
-
-    // n * n_ij / (a_i * b_j)
-    let numer = client.mul_scalar(&contingency, n)?;
-    let outer_safe = client.maximum(
-        &outer,
-        &Tensor::<R>::full_scalar(&[1], dtype, 1e-15, device)?,
-    )?;
-    let ratio = client.div(&numer, &outer_safe)?;
-    let safe_ratio = client.maximum(
-        &ratio,
-        &Tensor::<R>::full_scalar(&[1], dtype, 1e-15, device)?,
-    )?;
-    let log_ratio = client.log(&safe_ratio)?;
-
-    let p_ij = client.div(&contingency, &n_t)?;
-    let mi_terms = client.mul(&p_ij, &log_ratio)?;
-    let mi_masked = client.where_cond(&mask, &mi_terms, &zero)?;
-    let mi = client.sum(&mi_masked, &[0, 1], false)?;
-
-    // NMI = 2 * MI / (H_true + H_pred)
-    let h_sum = client.add(&h_true, &h_pred)?;
-    let h_safe = client.maximum(
-        &h_sum,
-        &Tensor::<R>::full_scalar(&[], dtype, 1e-15, device)?,
-    )?;
-    let nmi = client.div(&client.mul_scalar(&mi, 2.0)?, &h_safe)?;
-    Ok(nmi)
+    let table = Contingency::new(labels_true, labels_pred, "normalized_mutual_info_score")?;
+    let entropies = table.entropy(&table.by_true) + table.entropy(&table.by_pred);
+    // Two labellings that split nothing are the same.
+    let score = if table.by_true.len() == 1 && table.by_pred.len() == 1 {
+        1.0
+    } else {
+        2.0 * table.mutual_information() / entropies
+    };
+    scalar(score, labels_true)
 }
 
 /// Homogeneity, Completeness, V-Measure.
 pub fn homogeneity_completeness_v_measure_impl<R, C>(
-    client: &C,
+    _client: &C,
     labels_true: &Tensor<R>,
     labels_pred: &Tensor<R>,
 ) -> Result<HCVScore<R>>
 where
     R: Runtime<DType = DType>,
-    C: ReduceOps<R>
-        + ScalarOps<R>
-        + TensorOps<R>
-        + CompareOps<R>
-        + ConditionalOps<R>
-        + ShapeOps<R>
-        + UnaryOps<R>
-        + UtilityOps<R>
-        + IndexingOps<R>
-        + TypeConversionOps<R>
-        + RuntimeClient<R>,
+    C: RuntimeClient<R>,
 {
-    let dtype = DType::F64;
-    let device = labels_true.device();
-    let n = labels_true.shape()[0] as f64;
-
-    let (contingency, _n_true, _n_pred) = contingency_matrix(client, labels_true, labels_pred)?;
-
-    let a = client.sum(&contingency, &[1], false)?; // [n_true] = class sizes
-    let b = client.sum(&contingency, &[0], false)?; // [n_pred] = cluster sizes
-
-    let h_c = entropy_from_counts(client, &a, n)?; // H(C) entropy of classes
-    let h_k = entropy_from_counts(client, &b, n)?; // H(K) entropy of clusters
-
-    // H(C|K) = -sum_{ij} (n_ij/n) * log(n_ij / b_j)
-    let n_t = Tensor::<R>::full_scalar(&[1], dtype, n, device)?;
-    let zero = Tensor::<R>::zeros(&[1], dtype, device)?;
-    let mask = client.gt(&contingency, &zero)?;
-
-    let b_row = b.unsqueeze(0)?;
-    let b_safe = client.maximum(
-        &b_row,
-        &Tensor::<R>::full_scalar(&[1], dtype, 1e-15, device)?,
+    let table = Contingency::new(
+        labels_true,
+        labels_pred,
+        "homogeneity_completeness_v_measure",
     )?;
-    let ratio_ck = client.div(&contingency, &b_safe)?;
-    let safe_ratio_ck = client.maximum(
-        &ratio_ck,
-        &Tensor::<R>::full_scalar(&[1], dtype, 1e-15, device)?,
-    )?;
-    let log_ck = client.log(&safe_ratio_ck)?;
-    let p_ij = client.div(&contingency, &n_t)?;
-    let terms_ck = client.mul(&p_ij, &log_ck)?;
-    let masked_ck = client.where_cond(&mask, &terms_ck, &zero)?;
-    let h_c_given_k = client.mul_scalar(&client.sum(&masked_ck, &[0, 1], false)?, -1.0)?;
-
-    // H(K|C) = -sum_{ij} (n_ij/n) * log(n_ij / a_i)
-    let a_col = a.unsqueeze(1)?;
-    let a_safe = client.maximum(
-        &a_col,
-        &Tensor::<R>::full_scalar(&[1], dtype, 1e-15, device)?,
-    )?;
-    let ratio_kc = client.div(&contingency, &a_safe)?;
-    let safe_ratio_kc = client.maximum(
-        &ratio_kc,
-        &Tensor::<R>::full_scalar(&[1], dtype, 1e-15, device)?,
-    )?;
-    let log_kc = client.log(&safe_ratio_kc)?;
-    let terms_kc = client.mul(&p_ij, &log_kc)?;
-    let masked_kc = client.where_cond(&mask, &terms_kc, &zero)?;
-    let h_k_given_c = client.mul_scalar(&client.sum(&masked_kc, &[0, 1], false)?, -1.0)?;
-
-    // Homogeneity = 1 - H(C|K) / H(C)
-    let h_c_safe = client.maximum(&h_c, &Tensor::<R>::full_scalar(&[], dtype, 1e-15, device)?)?;
-    let homogeneity = client.sub_scalar(&client.div(&h_c_given_k, &h_c_safe)?, 1.0)?;
-    let homogeneity = client.mul_scalar(&homogeneity, -1.0)?; // 1 - x = -(x - 1)
-
-    // Completeness = 1 - H(K|C) / H(K)
-    let h_k_safe = client.maximum(&h_k, &Tensor::<R>::full_scalar(&[], dtype, 1e-15, device)?)?;
-    let completeness = client.sub_scalar(&client.div(&h_k_given_c, &h_k_safe)?, 1.0)?;
-    let completeness = client.mul_scalar(&completeness, -1.0)?;
-
-    // V-Measure = 2 * H * C / (H + C)
-    let hc_sum = client.add(&homogeneity, &completeness)?;
-    let hc_safe = client.maximum(
-        &hc_sum,
-        &Tensor::<R>::full_scalar(&[], dtype, 1e-15, device)?,
-    )?;
-    let hc_prod = client.mul(&homogeneity, &completeness)?;
-    let v_measure = client.div(&client.mul_scalar(&hc_prod, 2.0)?, &hc_safe)?;
-
+    let mi = table.mutual_information();
+    let share = |sizes: &[usize]| match sizes.len() {
+        1 => 1.0,
+        _ => mi / table.entropy(sizes),
+    };
+    let homogeneity = share(&table.by_true);
+    let completeness = share(&table.by_pred);
+    let sum = homogeneity + completeness;
+    let v_measure = if sum == 0.0 {
+        0.0
+    } else {
+        2.0 * homogeneity * completeness / sum
+    };
     Ok(HCVScore {
-        homogeneity,
-        completeness,
-        v_measure,
+        homogeneity: scalar(homogeneity, labels_true)?,
+        completeness: scalar(completeness, labels_true)?,
+        v_measure: scalar(v_measure, labels_true)?,
     })
 }

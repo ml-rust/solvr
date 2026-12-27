@@ -2,6 +2,7 @@
 //!
 //! Uses numr tensor ops - backend-optimized (SIMD on CPU, kernels on GPU).
 use crate::DType;
+use crate::common::len_1d;
 
 use numr::algorithm::fft::{FftAlgorithms, FftDirection, FftNormalization};
 use numr::error::{Error, Result};
@@ -32,7 +33,7 @@ where
         + ShapeOps<R>
         + RuntimeClient<R>,
 {
-    let n = x.shape()[0];
+    let n = len_1d(x, "x")?;
     let device = x.device();
 
     if n == 0 {
@@ -55,10 +56,18 @@ where
     }
 
     // Compute output length
-    let output_len = (n * num).div_ceil(den);
+    let too_long = || Error::InvalidArgument {
+        arg: "num/den",
+        reason: format!("resampling {n} samples by {num}/{den} is too long"),
+    };
+    let output_len = n.checked_mul(num).ok_or_else(too_long)?.div_ceil(den);
 
     // FFT requires power-of-2. We'll pad both input and output to common power-of-2.
-    let fft_len = n.max(output_len).next_power_of_two();
+    let fft_len = n
+        .max(output_len)
+        .checked_next_power_of_two()
+        .filter(|&len| len <= isize::MAX as usize / 16)
+        .ok_or_else(too_long)?;
 
     // Pad input to fft_len
     let x_padded = if n < fft_len {

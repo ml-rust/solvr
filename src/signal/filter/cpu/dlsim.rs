@@ -12,6 +12,7 @@
 //! Each state x[k+1] depends on the previous state x[k]. This data dependency
 //! makes parallelization impossible - GPU acceleration provides ZERO benefit.
 
+use crate::common::host_vec;
 use crate::signal::filter::traits::conversions::FilterConversions;
 use crate::signal::filter::traits::lti_system::{DiscreteTimeLtiAlgorithms, DlsimResult};
 use crate::signal::filter::traits::state_space::StateSpaceConversions;
@@ -75,7 +76,7 @@ fn dlsim_ss_impl(
     device: &<CpuRuntime as numr::runtime::Runtime>::Device,
 ) -> Result<DlsimResult<CpuRuntime>> {
     let n_states = ss.num_states();
-    let u_data: Vec<f64> = u.to_vec();
+    let u_data: Vec<f64> = host_vec(u)?;
     let n_samples = u_data.len();
 
     if n_samples == 0 {
@@ -87,7 +88,7 @@ fn dlsim_ss_impl(
 
     // Handle zero-state system (just feedthrough)
     if n_states == 0 {
-        let d_data: Vec<f64> = ss.d.to_vec();
+        let d_data: Vec<f64> = host_vec(&ss.d)?;
         let d_val = if d_data.is_empty() { 0.0 } else { d_data[0] };
 
         let y: Vec<f64> = u_data.iter().map(|&ui| d_val * ui).collect();
@@ -101,14 +102,14 @@ fn dlsim_ss_impl(
     }
 
     // Get state-space matrices (CPU memory - no transfer)
-    let a_data: Vec<f64> = ss.a.to_vec();
-    let b_data: Vec<f64> = ss.b.to_vec();
-    let c_data: Vec<f64> = ss.c.to_vec();
-    let d_data: Vec<f64> = ss.d.to_vec();
+    let a_data: Vec<f64> = host_vec(&ss.a)?;
+    let b_data: Vec<f64> = host_vec(&ss.b)?;
+    let c_data: Vec<f64> = host_vec(&ss.c)?;
+    let d_data: Vec<f64> = host_vec(&ss.d)?;
 
     // Initialize state
     let mut x = if let Some(x0_tensor) = x0 {
-        let x0_data: Vec<f64> = x0_tensor.to_vec();
+        let x0_data: Vec<f64> = host_vec(x0_tensor)?;
         if x0_data.len() != n_states {
             return Err(Error::InvalidArgument {
                 arg: "x0",

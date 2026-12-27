@@ -11,6 +11,7 @@
 // Allow manual div_ceil for clarity
 #![allow(clippy::manual_div_ceil)]
 
+use crate::common::host_vec;
 use crate::signal::filter::traits::fir_design::{FirDesignAlgorithms, FirWindow};
 use crate::signal::filter::types::FilterType;
 use crate::window::WindowFunctions;
@@ -309,7 +310,7 @@ fn minimum_phase_cpu(client: &CpuClient, h: &Tensor<CpuRuntime>) -> Result<Tenso
 
     // For now, return a windowed version of the first half
     // (Complete implementation would use cepstrum method)
-    let h_data: Vec<f64> = h.to_vec();
+    let h_data: Vec<f64> = host_vec(h)?;
     let h_min: Vec<f64> = h_data[..m].to_vec();
 
     let device = h.device();
@@ -388,7 +389,7 @@ fn generate_window(
 }
 
 fn compute_gain(h: &Tensor<CpuRuntime>, cutoff: &[f64], filter_type: FilterType) -> Result<f64> {
-    let h_data: Vec<f64> = h.to_vec();
+    let h_data: Vec<f64> = host_vec(h)?;
 
     // Compute gain at passband center frequency
     let freq = match filter_type {

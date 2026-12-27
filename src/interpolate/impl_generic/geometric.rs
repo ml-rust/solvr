@@ -22,7 +22,7 @@ pub fn map_coordinates_impl<R, C>(
     input: &Tensor<R>,
     coordinates: &Tensor<R>,
     order: InterpolationOrder,
-    _cval: f64,
+    cval: f64,
 ) -> InterpolateResult<Tensor<R>>
 where
     R: Runtime<DType = DType>,
@@ -51,6 +51,13 @@ where
     let input_shape = input.shape().to_vec();
     let dtype = input.dtype();
 
+    if input.numel() == 0 {
+        return Err(InterpolateError::InvalidParameter {
+            parameter: "input".to_string(),
+            message: format!("must not be empty, got shape {input_shape:?}"),
+        });
+    }
+
     // Flatten input for easier indexing
     let input_flat = input
         .contiguous()?
@@ -65,7 +72,22 @@ where
         coord_arrays.push(c_flat);
     }
 
-    match order {
+    // 1 where a point lies inside the input, within the rounding error of the
+    // coordinates.
+    let eps = match dtype {
+        DType::F64 => f64::EPSILON,
+        _ => f64::from(f32::EPSILON),
+    };
+    let mut inside = client.fill(&[output_total], 1.0, dtype)?;
+    for (c, &size) in coord_arrays.iter().zip(&input_shape) {
+        let slack = 16.0 * eps * size as f64;
+        let low = client.fill(&[output_total], -slack, dtype)?;
+        let high = client.fill(&[output_total], (size - 1) as f64 + slack, dtype)?;
+        inside = client.mul(&inside, &client.ge(c, &low)?)?;
+        inside = client.mul(&inside, &client.le(c, &high)?)?;
+    }
+
+    let result = match order {
         InterpolationOrder::Nearest => {
             // Round coordinates and clamp to bounds
             let mut flat_idx = client.fill(&[output_total], 0.0, dtype)?;
@@ -82,9 +104,7 @@ where
             // Convert to integer indices and gather
             let idx_flat = flat_idx.reshape(&[output_total])?;
             let idx_int = client.cast(&idx_flat, numr::dtype::DType::I64)?;
-            let result = client.index_select(&input_flat, 0, &idx_int)?;
-
-            result.reshape(output_shape).map_err(|e| e.into())
+            client.index_select(&input_flat, 0, &idx_int)?
         }
         InterpolationOrder::Linear => {
             // N-dimensional linear interpolation
@@ -141,10 +161,12 @@ where
                 let weighted = client.mul(&values, &corner_weight)?;
                 result = client.add(&result, &weighted)?;
             }
-
-            result.reshape(output_shape).map_err(|e| e.into())
+            result
         }
-    }
+    };
+    let outside = client.fill(&[output_total], cval, dtype)?;
+    let result = client.where_cond(&inside, &result, &outside)?;
+    Ok(result.reshape(output_shape)?)
 }
 
 /// Generic affine_transform implementation.
@@ -173,11 +195,33 @@ where
     let dtype = input.dtype();
     let out_shape = output_shape.unwrap_or(input.shape()).to_vec();
 
+    if matrix.shape() != [ndim, ndim] || offset.shape() != [ndim] || out_shape.len() != ndim {
+        return Err(InterpolateError::InvalidParameter {
+            parameter: "matrix/offset/output_shape".to_string(),
+            message: format!(
+                "a {ndim}-D input needs a [{ndim}, {ndim}] matrix, [{ndim}] offset and {ndim}-D \
+                 output, got {:?}, {:?} and {out_shape:?}",
+                matrix.shape(),
+                offset.shape()
+            ),
+        });
+    }
+    let total = out_shape
+        .iter()
+        .try_fold(1usize, |acc, &s| acc.checked_mul(s))
+        .filter(|&t| {
+            t > 0
+                && t.checked_mul(8 * (ndim + 1))
+                    .is_some_and(|b| b <= isize::MAX as usize)
+        })
+        .ok_or_else(|| InterpolateError::InvalidParameter {
+            parameter: "output_shape".to_string(),
+            message: format!("{out_shape:?} is empty or too large"),
+        })?;
+
     // Generate output coordinate grid
     let coordinates = generate_coordinate_grid(client, &out_shape, dtype)?;
     // coordinates shape: [ndim, total_output_points]
-
-    let total: usize = out_shape.iter().product();
 
     // Reshape coordinates to [ndim, total]
     let coords_flat = coordinates.reshape(&[ndim, total])?;
@@ -265,6 +309,13 @@ where
                 zoom.len(),
                 ndim
             ),
+        });
+    }
+
+    if zoom.iter().any(|z| !(*z > 0.0 && z.is_finite())) {
+        return Err(InterpolateError::InvalidParameter {
+            parameter: "zoom".to_string(),
+            message: format!("factors must be positive and finite, got {zoom:?}"),
         });
     }
 

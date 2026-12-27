@@ -4,6 +4,7 @@
 //! statistics over sliding windows, which involves sequential data access
 //! patterns that don't parallelize efficiently on GPU.
 
+use crate::common::host_vec;
 use crate::signal::traits::wiener::WienerAlgorithms;
 use numr::error::{Error, Result};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -67,7 +68,7 @@ fn wiener_cpu(
     }
 
     // CPU-specific: extract data for processing
-    let data: Vec<f64> = x.to_vec();
+    let data: Vec<f64> = host_vec(x)?;
     let half = ksize / 2;
 
     // Compute local mean and variance for each point
@@ -164,7 +165,7 @@ fn wiener2d_cpu(
     }
 
     // CPU-specific: extract data for processing
-    let data: Vec<f64> = x.to_vec();
+    let data: Vec<f64> = host_vec(x)?;
     let half_h = kh / 2;
     let half_w = kw / 2;
 

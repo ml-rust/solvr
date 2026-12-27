@@ -28,6 +28,7 @@
 //! mask **once** to build the CSR index arrays.  All per-Newton-step operations
 //! remain on device.
 
+use crate::common::host_vec;
 use numr::autograd::DualTensor;
 use numr::dtype::DType;
 use numr::error::Result;
@@ -117,7 +118,7 @@ where
     // We read the merged [n, n] matrix once, in row-major order, to identify
     // which entries exceed the threshold.  This is the *only* host transfer
     // in the entire detection procedure.
-    let merged_data: Vec<f64> = merged.to_vec();
+    let merged_data: Vec<f64> = host_vec(&merged)?;
 
     // Build CSR arrays from the threshold mask.
     let mut row_ptrs: Vec<i64> = Vec::with_capacity(n + 1);

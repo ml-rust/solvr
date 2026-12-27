@@ -9,8 +9,8 @@ use numr::tensor::Tensor;
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::minimize::MinimizeOptions;
 
-use super::helpers::{TensorMinimizeResult, backtracking_line_search_tensor};
-use super::utils::{SINGULAR_THRESHOLD, finite_difference_gradient, tensor_dot, tensor_norm};
+use super::helpers::{TensorMinimizeResult, is_flat, step_downhill};
+use super::utils::{finite_difference_gradient, tensor_dot, tensor_norm};
 
 /// Conjugate gradient method for minimization using tensors.
 ///
@@ -69,9 +69,24 @@ where
         }
 
         // Line search
-        let (x_new, fx_new, evals) =
-            backtracking_line_search_tensor(client, &f, &x, &p, fx, &grad)?;
-        nfev += evals;
+        let (step, restarted) = step_downhill(client, &f, &x, &p, fx, &grad, 0.1, options.eps)?;
+        nfev += step.nfev;
+        let Some((x_new, fx_new)) = step.found else {
+            return Ok(TensorMinimizeResult {
+                x,
+                fun: fx,
+                iterations: iter + 1,
+                nfev,
+                converged: is_flat(grad_norm, fx),
+            });
+        };
+        if restarted {
+            p = client
+                .mul_scalar(&grad, -1.0)
+                .map_err(|e| OptimizeError::NumericalError {
+                    message: format!("cg: restart - {}", e),
+                })?;
+        }
 
         // Check convergence
         let dx = client
@@ -118,7 +133,7 @@ where
             }
         })?;
 
-        let beta = if grad_old_norm_sq > SINGULAR_THRESHOLD {
+        let beta = if grad_old_norm_sq > 0.0 {
             (beta_num / grad_old_norm_sq).max(0.0) // Restart if negative
         } else {
             0.0

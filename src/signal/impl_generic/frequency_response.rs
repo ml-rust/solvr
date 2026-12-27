@@ -3,6 +3,7 @@
 // Allow non-snake_case for `worN` parameter - follows SciPy's naming convention
 #![allow(non_snake_case)]
 use crate::DType;
+use crate::common::host_vec;
 
 use crate::signal::filter::types::SosFilter;
 use crate::signal::traits::frequency_response::{FreqzResult, FreqzSpec};
@@ -37,8 +38,8 @@ where
     let n_freqs = w.len();
 
     // Get filter coefficients
-    let b_data: Vec<f64> = b.to_vec();
-    let a_data: Vec<f64> = a.to_vec();
+    let b_data: Vec<f64> = host_vec(b)?;
+    let a_data: Vec<f64> = host_vec(a)?;
 
     let _nb = b_data.len();
     let _na = a_data.len();
@@ -142,7 +143,7 @@ where
     let n_freqs = w.len();
 
     // Get SOS coefficients
-    let sos_data: Vec<f64> = sos.sections.to_vec();
+    let sos_data: Vec<f64> = host_vec(&sos.sections)?;
 
     // Initialize H = 1 (unity)
     let mut h_real = vec![1.0; n_freqs];
@@ -215,9 +216,9 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + TensorOps<R> + RuntimeClient<R>,
 {
-    let w_data: Vec<f64> = w.to_vec();
-    let b_data: Vec<f64> = b.to_vec();
-    let a_data: Vec<f64> = a.to_vec();
+    let w_data: Vec<f64> = host_vec(w)?;
+    let b_data: Vec<f64> = host_vec(b)?;
+    let a_data: Vec<f64> = host_vec(a)?;
     let device = w.device();
 
     let _nb = b_data.len();

@@ -9,10 +9,10 @@ use crate::pde::types::{BoundarySpec, FdmOptions, FemResult};
 
 /// Finite element method algorithms for PDE solving.
 pub trait FiniteElementAlgorithms<R: Runtime<DType = DType>> {
-    /// 1D FEM: -d/dx(du/dx) + q(x)u = f(x) on interval defined by x_nodes.
+    /// 1D FEM: -u'' = f(x) on the interval that `x_nodes` divides.
     ///
     /// Uses linear hat basis functions, assembles tridiagonal stiffness matrix,
-    /// solves with banded solver.
+    /// solves it by elimination.
     fn fem_1d(
         &self,
         f_rhs: &Tensor<R>,

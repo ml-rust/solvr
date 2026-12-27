@@ -13,7 +13,7 @@ use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::minimize::MinimizeOptions;
 
 use super::helpers::{TensorMinimizeResult, compare_f64_nan_safe};
-use super::utils::SINGULAR_THRESHOLD;
+use super::utils::{SINGULAR_THRESHOLD, tensor_norm};
 
 /// Nelder-Mead simplex method for minimization using tensor operations.
 ///
@@ -84,7 +84,14 @@ where
 
         // Check convergence
         let f_range = f_values[worst_idx] - f_values[best_idx];
-        if f_range < options.f_tol {
+        // Equal values alone do not mean a small simplex: it can straddle the minimum.
+        if f_range < options.f_tol
+            && is_small(client, &vertices, best_idx, options.x_tol).map_err(|e| {
+                OptimizeError::NumericalError {
+                    message: format!("nelder_mead: simplex size - {}", e),
+                }
+            })?
+        {
             return Ok(TensorMinimizeResult {
                 x: vertices[best_idx].clone(),
                 fun: f_values[best_idx],
@@ -200,6 +207,27 @@ where
         nfev,
         converged: false,
     })
+}
+
+/// Whether every vertex is within `x_tol` of the best one, or as near as
+/// rounding allows.
+fn is_small<R, C>(
+    client: &C,
+    vertices: &[Tensor<R>],
+    best: usize,
+    x_tol: f64,
+) -> numr::error::Result<bool>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + RuntimeClient<R>,
+{
+    let limit = x_tol.max(1e-15 * tensor_norm(client, &vertices[best])?);
+    for vertex in vertices {
+        if tensor_norm(client, &client.sub(vertex, &vertices[best])?)? > limit {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Initialize simplex with n+1 vertices using pure tensor operations.

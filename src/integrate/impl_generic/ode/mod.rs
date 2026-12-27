@@ -7,7 +7,6 @@ use crate::DType;
 mod bdf;
 mod bvp;
 mod dae;
-mod dae_helpers;
 mod dae_ic;
 mod dae_jacobian;
 pub mod dense_output;
@@ -19,6 +18,7 @@ mod dop853;
 pub mod events;
 mod jacobian;
 mod lsoda;
+mod multistep;
 mod radau;
 mod rk23;
 mod rk45;
@@ -142,27 +142,19 @@ pub struct ODEResultTensor<R: Runtime<DType = DType>> {
 }
 
 impl<R: Runtime<DType = DType>> ODEResultTensor<R> {
-    /// Get the final state as a tensor (stays on device).
-    ///
-    /// Note: This extracts the last row and transfers to CPU to rebuild as 1-D tensor.
-    /// For on-device access, index directly into `self.y`.
-    pub fn y_final(&self) -> Result<Tensor<R>>
-    where
-        R: Runtime<DType = DType>,
-    {
-        // Get shape info
-        let shape = self.y.shape();
-        if shape.len() != 2 || shape[0] == 0 {
-            return Err(numr::error::Error::InvalidArgument {
+    /// Get the final state as a 1-D tensor (stays on device).
+    pub fn y_final(&self) -> Result<Tensor<R>> {
+        match *self.y.shape() {
+            [steps, variables] if steps > 0 => self
+                .y
+                .narrow(0, steps - 1, 1)?
+                .contiguous()?
+                .reshape(&[variables]),
+            _ => Err(numr::error::Error::InvalidArgument {
                 arg: "y",
                 reason: "Expected 2D tensor with at least one row".to_string(),
-            });
+            }),
         }
-
-        // Can't easily get device here without RuntimeClient, so we return the full tensor
-        // The caller can use y_final_vec() for the actual last row values
-        // or index into y directly if they need on-device access
-        Ok(self.y.clone())
     }
 
     /// Get the final state as a `Vec<f64>`.
@@ -227,9 +219,27 @@ where
     C: numr::ops::TensorOps<R> + numr::ops::ScalarOps<R> + numr::runtime::RuntimeClient<R>,
     F: Fn(&Tensor<R>, &Tensor<R>) -> Result<Tensor<R>>,
 {
+    solve_ivp_dyn(client, &f, t_span, y0, options)
+}
+
+/// `f(t, y)` behind a reference.
+type RightHandSide<'a, R> = dyn Fn(&Tensor<R>, &Tensor<R>) -> Result<Tensor<R>> + 'a;
+
+/// [`solve_ivp_impl`] for a function behind a reference, so that it can call itself.
+fn solve_ivp_dyn<R, C>(
+    client: &C,
+    f: &RightHandSide<'_, R>,
+    t_span: [f64; 2],
+    y0: &Tensor<R>,
+    options: &ODEOptions,
+) -> IntegrateResult<ODEResultTensor<R>>
+where
+    R: Runtime<DType = DType>,
+    C: numr::ops::TensorOps<R> + numr::ops::ScalarOps<R> + numr::runtime::RuntimeClient<R>,
+{
     let [t_start, t_end] = t_span;
 
-    if t_start >= t_end {
+    if t_start == t_end || !(t_end - t_start).is_finite() {
         return Err(IntegrateError::InvalidInterval {
             a: t_start,
             b: t_end,
@@ -241,6 +251,14 @@ where
         return Err(IntegrateError::InvalidInput {
             context: "solve_ivp: initial condition cannot be empty".to_string(),
         });
+    }
+
+    // Backwards in time is forwards in -t.
+    if t_end < t_start {
+        let mirrored = |s: &Tensor<R>, y: &Tensor<R>| client.neg(&f(&client.neg(s)?, y)?);
+        let mut result = solve_ivp_dyn(client, &mirrored, [-t_start, -t_end], y0, options)?;
+        result.t = client.neg(&result.t)?;
+        return Ok(result);
     }
 
     match options.method {

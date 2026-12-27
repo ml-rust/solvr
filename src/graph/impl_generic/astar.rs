@@ -3,6 +3,7 @@
 //! Uses heuristic function to guide search with priority queue.
 //! Implemented sequentially at API boundary.
 use crate::DType;
+use crate::common::host_vec;
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -14,7 +15,9 @@ use numr::tensor::Tensor;
 
 use crate::graph::traits::types::{GraphData, PathResult};
 
-use super::helpers::{extract_csr_arrays, validate_node};
+use super::helpers::{
+    extract_csr_arrays, from_order_key, order_key, require_non_negative, validate_node,
+};
 
 /// A* search for shortest path from source to target.
 ///
@@ -46,9 +49,10 @@ where
 
     // Extract CSR at API boundary
     let (row_ptrs, col_indices, values, n) = extract_csr_arrays(graph)?;
+    require_non_negative(&values, "astar")?;
 
     // Extract heuristic values to CPU
-    let h_vals: Vec<f64> = heuristic.to_vec();
+    let h_vals: Vec<f64> = host_vec(heuristic)?;
 
     // Get device from graph adjacency
     let device = match &graph.adjacency {
@@ -64,11 +68,11 @@ where
     // Priority queue: (f_score, node_id) where f = g + h
     let mut heap = BinaryHeap::new();
     let f_init = h_vals[source];
-    heap.push(Reverse((f_init.to_bits() as i64, source as i64))); // Convert f64 to bits for ordering
+    heap.push(Reverse((order_key(f_init), source as i64)));
 
     while let Some(Reverse((f_bits, current_i64))) = heap.pop() {
         let current = current_i64 as usize;
-        let f_score = f64::from_bits(f_bits as u64);
+        let f_score = from_order_key(f_bits);
 
         // Early termination if target reached
         if current == target {
@@ -107,7 +111,7 @@ where
                 parent[neighbor] = current as i64;
 
                 let f_new = new_g + h_vals[neighbor];
-                heap.push(Reverse((f_new.to_bits() as i64, neighbor as i64)));
+                heap.push(Reverse((order_key(f_new), neighbor as i64)));
             }
         }
     }

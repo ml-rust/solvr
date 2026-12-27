@@ -1,5 +1,6 @@
 //! Adaptive Gauss-Kronrod quadrature.
 use crate::DType;
+use crate::common::host_vec;
 
 use numr::error::{Error, Result};
 use numr::ops::TensorOps;
@@ -182,7 +183,7 @@ where
 
     // Evaluate function at all 15 points in one call
     let f_values = f(&x_tensor)?;
-    let fvals: Vec<f64> = f_values.to_vec();
+    let fvals: Vec<f64> = host_vec(&f_values)?;
 
     // Compute Kronrod (15-point) result
     let mut result_kronrod = 0.0;

@@ -14,7 +14,7 @@ use numr::tensor::Tensor;
 
 use crate::graph::traits::types::{AllPairsResult, GraphData};
 
-use super::helpers::extract_csr_arrays;
+use super::helpers::{extract_csr_arrays, negative_cycle};
 
 /// Johnson's all-pairs shortest paths.
 ///
@@ -35,21 +35,14 @@ where
         _ => unreachable!(), // extract_csr_arrays already validated CSR
     };
 
-    // Step 1: Run Bellman-Ford from a virtual source (s) connected to all nodes with 0-weight edges
-    // This reweights the graph so all weights are non-negative
-    // Equivalently, compute h[v] = min distances from implicit virtual source
-    let mut h = vec![f64::INFINITY; n];
-    h[0] = 0.0; // Start from node 0 (arbitrary choice for virtual source)
-
-    // Bellman-Ford-style relaxation V-1 times
-    for _ in 0..(n - 1) {
+    // Step 1: Bellman-Ford from a virtual source with a free edge to every node.
+    // Its distances make every edge weight non-negative.
+    let mut h = vec![0.0; n];
+    let mut settled = false;
+    for _ in 0..=n {
         let mut updated = false;
 
         for u in 0..n {
-            if h[u].is_infinite() {
-                continue;
-            }
-
             let start = row_ptrs[u] as usize;
             let end = row_ptrs[u + 1] as usize;
             for i in start..end {
@@ -57,7 +50,7 @@ where
                 let weight = values[i];
 
                 let new_h = h[u] + weight;
-                if new_h < h[v] {
+                if new_h < h[v] - 1e-12 * weight.abs() {
                     h[v] = new_h;
                     updated = true;
                 }
@@ -65,8 +58,12 @@ where
         }
 
         if !updated {
+            settled = true;
             break;
         }
+    }
+    if !settled {
+        return Err(negative_cycle("johnson"));
     }
 
     // Step 2: Reweight edges: w'(u, v) = w(u, v) + h[u] - h[v]
@@ -76,7 +73,8 @@ where
         let end = row_ptrs[u + 1] as usize;
         for i in start..end {
             let v = col_indices[i] as usize;
-            new_weights[i] += h[u] - h[v];
+            // Rounding must not leave a weight just below zero.
+            new_weights[i] = (values[i] + h[u] - h[v]).max(0.0);
         }
     }
 

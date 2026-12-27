@@ -8,70 +8,158 @@ use numr::tensor::Tensor;
 
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 
-use super::utils::tensor_dot;
+use super::utils::{tensor_dot, tensor_norm};
 
 // Re-export TensorMinimizeResult from traits for backwards compatibility
 pub use crate::optimize::minimize::traits::TensorMinimizeResult;
 
-/// Backtracking line search with Armijo condition using tensor operations.
+/// A point on a line, its value, and the evaluations spent finding it.
+pub struct LineStep<R: Runtime<DType = DType>> {
+    /// The point, or `None` if none better was found.
+    pub found: Option<(Tensor<R>, f64)>,
+    /// Number of function evaluations.
+    pub nfev: usize,
+}
+
+/// `x + alpha * p`.
+fn along<R, C>(client: &C, x: &Tensor<R>, p: &Tensor<R>, alpha: f64) -> Result<Tensor<R>>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + ScalarOps<R>,
+{
+    client.add(x, &client.mul_scalar(p, alpha)?)
+}
+
+/// Line search along `p` for the strong Wolfe conditions.
 ///
-/// All operations stay on device - no GPU->CPU transfers in the loop.
-pub fn backtracking_line_search_tensor<R, C, F>(
+/// The step lowers the function in proportion to its length, and leaves at most
+/// `curvature` of the slope. The second condition is what keeps a quasi-Newton
+/// approximation positive definite and conjugate directions downhill. `eps` is
+/// the finite-difference step used for the slope.
+#[allow(clippy::too_many_arguments)]
+pub fn wolfe_line_search<R, C, F>(
     client: &C,
     f: &F,
     x: &Tensor<R>,
     p: &Tensor<R>,
     fx: f64,
     grad: &Tensor<R>,
-) -> OptimizeResult<(Tensor<R>, f64, usize)>
+    curvature: f64,
+    eps: f64,
+) -> Result<LineStep<R>>
 where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
     F: Fn(&Tensor<R>) -> Result<f64>,
 {
-    let c = 0.0001;
-    let rho = 0.5;
+    let slope = tensor_dot(client, grad, p)?;
+    let length = tensor_norm(client, p)?;
+    // Not downhill, or not a number.
+    if !(slope < 0.0 && length.is_finite()) {
+        return Ok(LineStep {
+            found: None,
+            nfev: 0,
+        });
+    }
+    let probe = eps / length;
 
-    let grad_dot_p = tensor_dot(client, grad, p).map_err(|e| OptimizeError::NumericalError {
-        message: format!("line_search: grad_dot_p - {}", e),
-    })?;
-
+    // `low` satisfies the decrease condition and still slopes down; `high` is
+    // past a minimum. The slope there is known only if it was measured.
+    let (mut low, mut low_slope) = (0.0, slope);
+    let mut high: Option<(f64, Option<f64>)> = None;
+    let mut best: Option<(Tensor<R>, f64)> = None;
     let mut alpha = 1.0;
     let mut nfev = 0;
 
-    for _ in 0..50 {
-        // x_new = x + alpha * p (all on device)
-        let scaled_p = client
-            .mul_scalar(p, alpha)
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("line_search: scale p - {}", e),
-            })?;
-        let x_new = client
-            .add(x, &scaled_p)
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("line_search: x + alpha*p - {}", e),
-            })?;
-
-        let fx_new = f(&x_new).map_err(|e| OptimizeError::NumericalError {
-            message: format!("line_search: f eval - {}", e),
-        })?;
+    for _ in 0..60 {
+        let at = along(client, x, p, alpha)?;
+        let value = f(&at)?;
         nfev += 1;
-
-        if fx_new <= fx + c * alpha * grad_dot_p {
-            return Ok((x_new, fx_new, nfev));
+        if value <= fx + 1e-4 * alpha * slope && value < fx {
+            let ahead = f(&along(client, x, p, alpha + probe)?)?;
+            nfev += 1;
+            let here = (ahead - value) / probe;
+            if best.as_ref().is_none_or(|b| value <= b.1) {
+                best = Some((at, value));
+            }
+            if here.abs() <= curvature * slope.abs() {
+                return Ok(LineStep { found: best, nfev });
+            }
+            if here < 0.0 {
+                (low, low_slope) = (alpha, here);
+            } else {
+                high = Some((alpha, Some(here)));
+            }
+        } else {
+            high = Some((alpha, None));
         }
-
-        alpha *= rho;
+        alpha = match high {
+            None => 2.0 * alpha,
+            Some((high, slope_there)) => {
+                // Where a line between the two slopes crosses zero.
+                let part = slope_there.map_or(0.5, |s| low_slope / (low_slope - s));
+                let next = low + (high - low) * part.clamp(0.1, 0.9);
+                if next <= low || next >= high {
+                    break;
+                }
+                next
+            }
+        };
     }
-
-    Ok((x.clone(), fx, nfev))
+    Ok(LineStep { found: best, nfev })
 }
 
-/// Line search for Powell's method using tensor operations.
+/// Step along `p`, or straight downhill if `p` leads nowhere.
 ///
-/// Searches along the given direction to find a point with lower function value.
-/// All operations stay on device - no GPU->CPU transfers in the loop.
-pub fn line_search_tensor<R, C, F>(
+/// The flag tells whether `p` was given up, so that the caller forgets what
+/// produced it.
+#[allow(clippy::too_many_arguments)]
+pub fn step_downhill<R, C, F>(
+    client: &C,
+    f: &F,
+    x: &Tensor<R>,
+    p: &Tensor<R>,
+    fx: f64,
+    grad: &Tensor<R>,
+    curvature: f64,
+    eps: f64,
+) -> OptimizeResult<(LineStep<R>, bool)>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
+    F: Fn(&Tensor<R>) -> Result<f64>,
+{
+    let search = |p: &Tensor<R>| {
+        wolfe_line_search(client, f, x, p, fx, grad, curvature, eps).map_err(|e| {
+            OptimizeError::NumericalError {
+                message: format!("line search: {e}"),
+            }
+        })
+    };
+    let step = search(p)?;
+    if step.found.is_some() {
+        return Ok((step, false));
+    }
+    let downhill = client
+        .mul_scalar(grad, -1.0)
+        .map_err(|e| OptimizeError::NumericalError {
+            message: format!("line search: {e}"),
+        })?;
+    let mut again = search(&downhill)?;
+    again.nfev += step.nfev;
+    Ok((again, true))
+}
+
+/// Whether a gradient that no step can improve on is as small as finite
+/// differences can tell.
+pub fn is_flat(grad_norm: f64, fx: f64) -> bool {
+    grad_norm <= 1e-5 * (1.0 + fx.abs())
+}
+
+/// The minimum along a line through `x`, on either side of it, by Brent's method.
+///
+/// Returns the step, never to a higher value than `fx`.
+pub fn line_minimum<R, C, F>(
     client: &C,
     f: &F,
     x: &Tensor<R>,
@@ -83,44 +171,109 @@ where
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
     F: Fn(&Tensor<R>) -> Result<f64>,
 {
-    let mut alpha = 0.1;
     let mut nfev = 0;
-
-    let mut best_x = x.clone();
-    let mut best_fx = fx;
-
-    for _ in 0..20 {
-        // x_new = x + alpha * direction (all on device)
-        let scaled_dir =
-            client
-                .mul_scalar(direction, alpha)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("powell line_search: scale - {}", e),
-                })?;
-        let x_new = client
-            .add(x, &scaled_dir)
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("powell line_search: add - {}", e),
-            })?;
-
-        let fx_new = f(&x_new).map_err(|e| OptimizeError::NumericalError {
-            message: format!("powell line_search: f eval - {}", e),
-        })?;
+    let mut value = |alpha: f64| -> OptimizeResult<f64> {
         nfev += 1;
+        let value = along(client, x, direction, alpha).and_then(|at| f(&at));
+        let value = value.map_err(|e| OptimizeError::NumericalError {
+            message: format!("line minimum: {e}"),
+        })?;
+        Ok(if value.is_nan() { f64::INFINITY } else { value })
+    };
 
-        if fx_new < best_fx {
-            best_x = x_new;
-            best_fx = fx_new;
-            alpha *= 1.5;
+    // Walk downhill in growing steps until the value rises again.
+    const GOLD: f64 = std::f64::consts::GOLDEN_RATIO;
+    let (mut a, mut b, mut fb) = (0.0, 1.0, value(1.0)?);
+    if fb > fx {
+        (a, b, fb) = (1.0, 0.0, fx);
+    }
+    let mut c = b + GOLD * (b - a);
+    let mut fc = value(c)?;
+    for _ in 0..100 {
+        if fc >= fb {
+            break;
+        }
+        (a, b, fb) = (b, c, fc);
+        c = b + GOLD * (b - a);
+        fc = value(c)?;
+    }
+
+    // Brent: parabolas through the three lowest points, golden sections when
+    // they do not close in.
+    let (mut left, mut right) = (a.min(c), a.max(c));
+    let (mut best, mut second, mut third) = ((b, fb), (b, fb), (b, fb));
+    let (mut step, mut before) = (0.0f64, 0.0f64);
+    for _ in 0..100 {
+        let middle = (left + right) / 2.0;
+        let tolerance = 1e-8 * best.0.abs() + 1e-11;
+        if (best.0 - middle).abs() <= 2.0 * tolerance - (right - left) / 2.0 {
+            break;
+        }
+        let mut golden = true;
+        if before.abs() > tolerance {
+            let r = (best.0 - second.0) * (best.1 - third.1);
+            let q = (best.0 - third.0) * (best.1 - second.1);
+            let p = (best.0 - third.0) * q - (best.0 - second.0) * r;
+            let q = 2.0 * (q - r);
+            let parabola = -p / q;
+            let last = before;
+            before = step;
+            let to = best.0 + parabola;
+            if parabola.is_finite()
+                && parabola.abs() < (last / 2.0).abs()
+                && left < to
+                && to < right
+            {
+                step = parabola;
+                if to - left < 2.0 * tolerance || right - to < 2.0 * tolerance {
+                    step = tolerance.copysign(middle - best.0);
+                }
+                golden = false;
+            }
+        }
+        if golden {
+            before = if best.0 >= middle {
+                left - best.0
+            } else {
+                right - best.0
+            };
+            step = (2.0 - GOLD) * before;
+        }
+        let at = best.0
+            + if step.abs() >= tolerance {
+                step
+            } else {
+                tolerance.copysign(step)
+            };
+        let new = (at, value(at)?);
+        if new.1 <= best.1 {
+            if at >= best.0 {
+                left = best.0;
+            } else {
+                right = best.0;
+            }
+            (third, second, best) = (second, best, new);
         } else {
-            alpha *= 0.5;
-            if alpha < 1e-10 {
-                break;
+            if at < best.0 {
+                left = at;
+            } else {
+                right = at;
+            }
+            if new.1 <= second.1 || second.0 == best.0 {
+                (third, second) = (second, new);
+            } else if new.1 <= third.1 || third.0 == best.0 || third.0 == second.0 {
+                third = new;
             }
         }
     }
 
-    Ok((best_x, best_fx, nfev))
+    if best.1 >= fx || best.0 == 0.0 {
+        return Ok((x.clone(), fx, nfev));
+    }
+    let at = along(client, x, direction, best.0).map_err(|e| OptimizeError::NumericalError {
+        message: format!("line minimum: {e}"),
+    })?;
+    Ok((at, best.1, nfev))
 }
 
 /// Compare two f64 values, treating NaN as greater than all other values.

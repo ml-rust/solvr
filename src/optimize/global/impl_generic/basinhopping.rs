@@ -2,6 +2,7 @@
 //!
 //! All computation stays on device using numr tensor operations.
 
+use crate::common::host_vec;
 use numr::dtype::DType;
 use numr::error::Result;
 use numr::ops::{CompareOps, RandomOps, ScalarOps, TensorOps};
@@ -13,7 +14,10 @@ use crate::optimize::global::GlobalOptions;
 use crate::optimize::impl_generic::nelder_mead_impl;
 use crate::optimize::minimize::MinimizeOptions;
 
-use super::clamp_to_bounds;
+use super::{Draws, clamp_to_bounds};
+
+/// Hops without a better minimum before the search ends.
+const PATIENCE: usize = 100;
 
 /// Tensor-based result from basin-hopping.
 #[derive(Debug, Clone)]
@@ -58,7 +62,7 @@ where
                 message: format!("basinhopping: bounds range - {}", e),
             })?;
 
-    let step_size = 0.5_f64;
+    let draws = Draws::new(client, options.seed);
     let temperature = 1.0_f64;
 
     let local_opts = MinimizeOptions {
@@ -69,19 +73,30 @@ where
         eps: 1e-8,
     };
 
+    // The local search knows nothing of the bounds: it sees the function
+    // continued beyond them by its values on the boundary.
+    let inside = |x: &Tensor<R>| -> Result<f64> {
+        let x = client.minimum(&client.maximum(x, lower_bounds)?, upper_bounds)?;
+        f(&x)
+    };
+
     // Initial local optimization
-    let local_result = nelder_mead_impl(client, &f, x0, &local_opts)?;
-    let mut x_current = local_result.x;
+    let local_result = nelder_mead_impl(client, inside, x0, &local_opts)?;
+    let mut x_current = clamp_to_bounds(client, &local_result.x, lower_bounds, upper_bounds)?;
     let mut f_current = local_result.fun;
     let mut nfev = local_result.nfev;
 
     let mut x_best = x_current.clone();
     let mut f_best = f_current;
+    let mut since_best = 0;
 
     for iter in 0..options.max_iter {
+        // Long hops find new regions, short ones the next valley.
+        let step_size = 0.5 / f64::from(1u32 << (iter % 4));
+
         // Generate perturbation: delta = step_size * range * (2*rand - 1)
         let rand_perturb =
-            client
+            draws
                 .rand(&[n], DType::F64)
                 .map_err(|e| OptimizeError::NumericalError {
                     message: format!("basinhopping: rand perturb - {}", e),
@@ -125,7 +140,7 @@ where
             clamp_to_bounds(client, &x_perturbed_unclamped, lower_bounds, upper_bounds)?;
 
         // Local optimization from perturbed point
-        let local_result = nelder_mead_impl(client, &f, &x_perturbed, &local_opts)?;
+        let local_result = nelder_mead_impl(client, inside, &x_perturbed, &local_opts)?;
         let x_new = clamp_to_bounds(client, &local_result.x, lower_bounds, upper_bounds)?;
         let f_new = f(&x_new).map_err(|e| OptimizeError::NumericalError {
             message: format!("basinhopping: evaluation - {}", e),
@@ -138,12 +153,12 @@ where
             true
         } else {
             let accept_rand =
-                client
+                draws
                     .rand(&[1], DType::F64)
                     .map_err(|e| OptimizeError::NumericalError {
                         message: format!("basinhopping: accept rand - {}", e),
                     })?;
-            let accept_val: Vec<f64> = accept_rand.to_vec();
+            let accept_val: Vec<f64> = host_vec(&accept_rand)?;
             accept_val[0] < (-delta_f / temperature).exp()
         };
 
@@ -152,13 +167,17 @@ where
             f_current = f_new;
 
             if f_current < f_best {
+                if f_best - f_current > options.tol * (1.0 + f_best.abs()) {
+                    since_best = 0;
+                }
                 x_best = x_current.clone();
                 f_best = f_current;
             }
         }
 
-        // Check convergence
-        if (f_current - f_best).abs() < options.tol && iter > 10 {
+        // Converged when many hops in a row found nothing better
+        since_best += 1;
+        if since_best >= PATIENCE {
             return Ok(BasinHoppingTensorResult {
                 x: x_best,
                 fun: f_best,

@@ -2,6 +2,7 @@
 //!
 //! Infeasible-start primal-dual path following with a fixed centering parameter.
 
+use crate::common::host_vec;
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::ops::{CompareOps, ConditionalOps, ScalarOps, TensorOps};
@@ -734,10 +735,10 @@ where
     // scalar reduction operation. This is a control-flow computation (finding step bounds),
     // not a main algorithm computation, so the transfer overhead is acceptable.
 
-    let s_vals: Vec<f64> = s.to_vec();
-    let z_vals: Vec<f64> = z.to_vec();
-    let ds_vals: Vec<f64> = ds.to_vec();
-    let dz_vals: Vec<f64> = dz.to_vec();
+    let s_vals: Vec<f64> = host_vec(s)?;
+    let z_vals: Vec<f64> = host_vec(z)?;
+    let ds_vals: Vec<f64> = host_vec(ds)?;
+    let dz_vals: Vec<f64> = host_vec(dz)?;
 
     let tau = 0.995;
     let mut alpha: f64 = 1.0;

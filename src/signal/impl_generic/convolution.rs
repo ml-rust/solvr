@@ -121,6 +121,13 @@ where
     let kernel_h = kernel_contig.shape()[0];
     let kernel_w = kernel_contig.shape()[1];
 
+    if signal_h == 0 || signal_w == 0 {
+        return Err(Error::InvalidArgument {
+            arg: "signal",
+            reason: "convolve2d requires a non-empty signal".to_string(),
+        });
+    }
+
     // Calculate padded dimensions
     let full_h = signal_h + kernel_h - 1;
     let full_w = signal_w + kernel_w - 1;

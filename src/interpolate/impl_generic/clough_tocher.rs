@@ -36,17 +36,17 @@ where
         + DelaunayAlgorithms<R>
         + RuntimeClient<R>,
 {
-    let n = points.shape()[0];
     if points.shape().len() != 2 || points.shape()[1] != 2 {
         return Err(InterpolateError::InvalidParameter {
             parameter: "points".to_string(),
             message: "points must be [n, 2]".to_string(),
         });
     }
-    if values.shape()[0] != n {
+    let n = points.shape()[0];
+    if values.shape() != [n] {
         return Err(InterpolateError::ShapeMismatch {
             expected: n,
-            actual: values.shape()[0],
+            actual: values.numel(),
             context: "clough_tocher_fit: points vs values".to_string(),
         });
     }
@@ -95,184 +95,160 @@ where
         + DelaunayAlgorithms<R>
         + RuntimeClient<R>,
 {
-    let m = xi.shape()[0];
     if xi.shape().len() != 2 || xi.shape()[1] != 2 {
         return Err(InterpolateError::InvalidParameter {
             parameter: "xi".to_string(),
             message: "xi must be [m, 2]".to_string(),
         });
     }
+    let m = xi.shape()[0];
 
     let device = client.device();
+    let at = locate(client, &ct.triangulation, xi)?;
+    let value = |i: usize| client.index_select(&ct.values, 0, &at.vertices[i]);
+    let position = |i: usize| client.index_select(&ct.triangulation.points, 0, &at.vertices[i]);
+    let gradient = |i: usize| client.index_select(&ct.gradients, 0, &at.vertices[i]);
+    let f = [value(0)?, value(1)?, value(2)?];
+    let p = [position(0)?, position(1)?, position(2)?];
+    let g = [gradient(0)?, gradient(1)?, gradient(2)?];
+    let b = &at.weights;
 
-    // Find containing simplex for each query point → [m] i64
-    let simplex_ids = client
-        .delaunay_find_simplex(&ct.triangulation, xi)
-        .map_err(|e| InterpolateError::NumericalError {
-            message: format!("Find simplex failed: {}", e),
-        })?;
+    // Control points of the three cubics that meet at the centroid.
+    // A third of the way from vertex i to vertex j.
+    let slope = |i: usize, towards: &Tensor<R>| -> InterpolateResult<Tensor<R>> {
+        let along = client.mul(&g[i], &client.sub(towards, &p[i])?)?;
+        let rise = client.mul_scalar(&client.sum(&along, &[1], false)?, 1.0 / 3.0)?;
+        Ok(client.add(&f[i], &rise)?)
+    };
+    let centre = client.mul_scalar(&client.add(&client.add(&p[0], &p[1])?, &p[2])?, 1.0 / 3.0)?;
+    let inward = [slope(0, &centre)?, slope(1, &centre)?, slope(2, &centre)?];
+    // For the cubic opposite vertex i: the points on its edge j-k, and the one
+    // inside it, which makes the slope across that edge vary linearly along it.
+    // The triangle beyond the edge does the same, so the slopes agree.
+    let mut edges = Vec::with_capacity(3);
+    for i in 0..3 {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        let (near_j, near_k) = (slope(j, &p[k])?, slope(k, &p[j])?);
+        let edge = client.sub(&p[k], &p[j])?;
+        let to_centre = client.sub(&centre, &p[j])?;
+        // Where the centroid projects onto the edge, as a fraction of it.
+        let foot = client.div(
+            &client.sum(&client.mul(&to_centre, &edge)?, &[1], false)?,
+            &client.sum(&client.mul(&edge, &edge)?, &[1], false)?,
+        )?;
+        let across = |inner: &Tensor<R>, from: &Tensor<R>, to: &Tensor<R>| {
+            let along = client.mul(&foot, &client.sub(to, from)?)?;
+            client.sub(&client.sub(inner, from)?, &along)
+        };
+        let ends = client.add(
+            &across(&inward[j], &f[j], &near_j)?,
+            &across(&inward[k], &near_k, &f[k])?,
+        )?;
+        let along = client.mul(&foot, &client.sub(&near_k, &near_j)?)?;
+        let inside = client.add(
+            &client.add(&near_j, &along)?,
+            &client.mul_scalar(&ends, 0.5)?,
+        )?;
+        edges.push((near_j, near_k, inside));
+    }
+    // Two thirds of the way from each vertex to the centroid, and the centroid.
+    let mut nearer = Vec::with_capacity(3);
+    for j in 0..3 {
+        let sum = client.add(&edges[(j + 1) % 3].2, &edges[(j + 2) % 3].2)?;
+        nearer.push(client.mul_scalar(&client.add(&inward[j], &sum)?, 1.0 / 3.0)?);
+    }
+    let middle = client.add(&client.add(&nearer[0], &nearer[1])?, &nearer[2])?;
+    let middle = client.mul_scalar(&middle, 1.0 / 3.0)?;
 
-    // Mask for valid (inside hull) points: simplex_id >= 0
-    let zero = Tensor::zeros(&[m], DType::I64, device)?;
-    let valid_mask = client.ge(&simplex_ids, &zero)?; // [m] bool
-
-    // Clamp negative simplex IDs to 0 for safe indexing (results masked out later)
-    let safe_ids = client.maximum(&simplex_ids, &zero)?; // [m] i64
-
-    // Gather triangle vertex indices: simplices is [n_tri, 3]
-    // index_select(simplices, dim=0, index=safe_ids) → [m, 3] vertex indices
-    let tri_vertex_ids = client.index_select(&ct.triangulation.simplices, 0, &safe_ids)?; // [m, 3] i64
-
-    // Flatten vertex IDs for gathering from points/values/gradients
-    let tri_flat = tri_vertex_ids.reshape(&[m * 3])?; // [m*3] i64
-
-    // Gather vertex positions: points is [n, 2]
-    let verts_flat = client.index_select(&ct.triangulation.points, 0, &tri_flat)?; // [m*3, 2]
-    let verts = verts_flat.reshape(&[m, 3, 2])?; // [m, 3, 2]
-
-    // Gather vertex values: values is [n]
-    let vals_flat = client.index_select(&ct.values, 0, &tri_flat)?; // [m*3]
-    let vals = vals_flat.reshape(&[m, 3])?; // [m, 3]
-
-    // Gather vertex gradients: gradients is [n, 2]
-    let grads_flat = client.index_select(&ct.gradients, 0, &tri_flat)?; // [m*3, 2]
-    let grads = grads_flat.reshape(&[m, 3, 2])?; // [m, 3, 2]
-
-    // Extract vertex coordinates: p0, p1, p2 each [m, 2]
-    let p0 = verts.narrow(1, 0, 1)?.contiguous()?.reshape(&[m, 2])?; // [m, 2]
-    let p1 = verts.narrow(1, 1, 1)?.contiguous()?.reshape(&[m, 2])?;
-    let p2 = verts.narrow(1, 2, 1)?.contiguous()?.reshape(&[m, 2])?;
-
-    // Barycentric coordinates (vectorized 2x2 solve)
-    // d = p1 - p0, e = p2 - p0, q = xi - p0
-    let d = client.sub(&p1, &p0)?; // [m, 2]
-    let e = client.sub(&p2, &p0)?; // [m, 2]
-    let q = client.sub(xi, &p0)?; // [m, 2]
-
-    let d0 = d.narrow(1, 0, 1)?.contiguous()?.reshape(&[m])?; // [m]
-    let d1 = d.narrow(1, 1, 1)?.contiguous()?.reshape(&[m])?;
-    let e0 = e.narrow(1, 0, 1)?.contiguous()?.reshape(&[m])?;
-    let e1 = e.narrow(1, 1, 1)?.contiguous()?.reshape(&[m])?;
-    let q0 = q.narrow(1, 0, 1)?.contiguous()?.reshape(&[m])?;
-    let q1 = q.narrow(1, 1, 1)?.contiguous()?.reshape(&[m])?;
-
-    // det = d0*e1 - e0*d1
-    let det = client.sub(&client.mul(&d0, &e1)?, &client.mul(&e0, &d1)?)?;
-    // Safe inverse: clamp |det| away from 0, preserve sign
-    let eps = Tensor::full_scalar(&[m], DType::F64, 1e-15, device)?;
-    let neg_eps = Tensor::full_scalar(&[m], DType::F64, -1e-15, device)?;
-    let zero = Tensor::zeros(&[m], DType::F64, device)?;
-    let det_ge_zero = client.ge(&det, &zero)?;
-    let det_safe = client.where_cond(
-        &det_ge_zero,
-        &client.maximum(&det, &eps)?,
-        &client.minimum(&det, &neg_eps)?,
-    )?;
-    let one = Tensor::full_scalar(&[m], DType::F64, 1.0, device)?;
-    let inv_det = client.div(&one, &det_safe)?;
-
-    // b1 = inv_det * (e1*q0 - e0*q1), b2 = inv_det * (-d1*q0 + d0*q1)
-    let b1 = client.mul(
-        &inv_det,
-        &client.sub(&client.mul(&e1, &q0)?, &client.mul(&e0, &q1)?)?,
-    )?;
-    let b2 = client.mul(
-        &inv_det,
-        &client.sub(&client.mul(&d0, &q1)?, &client.mul(&d1, &q0)?)?,
-    )?;
-    let b0 = client.sub(
-        &client.sub(&Tensor::full_scalar(&[m], DType::F64, 1.0, device)?, &b1)?,
-        &b2,
-    )?;
-
-    // Extract per-vertex values: f0, f1, f2 each [m]
-    let f0 = vals.narrow(1, 0, 1)?.contiguous()?.reshape(&[m])?;
-    let f1 = vals.narrow(1, 1, 1)?.contiguous()?.reshape(&[m])?;
-    let f2 = vals.narrow(1, 2, 1)?.contiguous()?.reshape(&[m])?;
-
-    // Extract per-vertex gradients: g0, g1, g2 each [m, 2]
-    let g0 = grads.narrow(1, 0, 1)?.contiguous()?.reshape(&[m, 2])?;
-    let g1 = grads.narrow(1, 1, 1)?.contiguous()?.reshape(&[m, 2])?;
-    let g2 = grads.narrow(1, 2, 1)?.contiguous()?.reshape(&[m, 2])?;
-
-    // Edge vectors: e01 = p1-p0, e02 = p2-p0, e12 = p2-p1 each [m, 2]
-    let e01 = client.sub(&p1, &p0)?;
-    let e02 = client.sub(&p2, &p0)?;
-    let e12 = client.sub(&p2, &p1)?;
-
-    // Directional derivatives: dot(grad, edge) for each vertex-edge pair
-    // dot product along dim=1: sum(g * e, dim=1)
-    let df0_01 = client.sum(&client.mul(&g0, &e01)?, &[1], false)?; // [m]
-    let df1_01 = client.sum(&client.mul(&g1, &e01)?, &[1], false)?;
-    let df0_02 = client.sum(&client.mul(&g0, &e02)?, &[1], false)?;
-    let df2_02 = client.sum(&client.mul(&g2, &e02)?, &[1], false)?;
-    let df1_12 = client.sum(&client.mul(&g1, &e12)?, &[1], false)?;
-    let df2_12 = client.sum(&client.mul(&g2, &e12)?, &[1], false)?;
-
-    // Bernstein-Bézier control points
-    let third = Tensor::full_scalar(&[m], DType::F64, 1.0 / 3.0, device)?;
-    let c300 = f0.clone();
-    let c030 = f1.clone();
-    let c003 = f2.clone();
-    let c210 = client.add(&f0, &client.mul(&df0_01, &third)?)?;
-    let c120 = client.sub(&f1, &client.mul(&df1_01, &third)?)?;
-    let c201 = client.add(&f0, &client.mul(&df0_02, &third)?)?;
-    let c021 = client.add(&f1, &client.mul(&df1_12, &third)?)?;
-    let c102 = client.sub(&f2, &client.mul(&df2_02, &third)?)?;
-    let c012 = client.sub(&f2, &client.mul(&df2_12, &third)?)?;
-
-    // Interior control point: average of edge estimates
-    let sixth = Tensor::full_scalar(&[m], DType::F64, 1.0 / 6.0, device)?;
-    let c111_sum = client.add(
-        &client.add(&client.add(&c210, &c120)?, &client.add(&c201, &c021)?)?,
-        &client.add(&c102, &c012)?,
-    )?;
-    let c111 = client.mul(&c111_sum, &sixth)?;
-
-    // Evaluate cubic Bernstein polynomial
-    let b00 = client.mul(&b0, &b0)?;
-    let b11 = client.mul(&b1, &b1)?;
-    let b22 = client.mul(&b2, &b2)?;
-    let three = Tensor::full_scalar(&[m], DType::F64, 3.0, device)?;
-    let six = Tensor::full_scalar(&[m], DType::F64, 6.0, device)?;
-
-    // c300*b0³ + c030*b1³ + c003*b2³
-    let mut result = client.add(
-        &client.add(
-            &client.mul(&c300, &client.mul(&b00, &b0)?)?,
-            &client.mul(&c030, &client.mul(&b11, &b1)?)?,
-        )?,
-        &client.mul(&c003, &client.mul(&b22, &b2)?)?,
-    )?;
-
-    // + 3*(c210*b0²b1 + c120*b0*b1² + c201*b0²b2 + c021*b1²b2 + c102*b0*b2² + c012*b1*b2²)
-    let quad_terms = client.add(
-        &client.add(
-            &client.add(
-                &client.mul(&c210, &client.mul(&b00, &b1)?)?,
-                &client.mul(&c120, &client.mul(&b0, &b11)?)?,
-            )?,
-            &client.add(
-                &client.mul(&c201, &client.mul(&b00, &b2)?)?,
-                &client.mul(&c021, &client.mul(&b11, &b2)?)?,
-            )?,
-        )?,
-        &client.add(
-            &client.mul(&c102, &client.mul(&b0, &b22)?)?,
-            &client.mul(&c012, &client.mul(&b1, &b22)?)?,
-        )?,
-    )?;
-    result = client.add(&result, &client.mul(&three, &quad_terms)?)?;
-
-    // + 6*c111*b0*b1*b2
-    let b012 = client.mul(&b0, &client.mul(&b1, &b2)?)?;
-    result = client.add(&result, &client.mul(&six, &client.mul(&c111, &b012)?)?)?;
-
-    // Apply fill_value for points outside the convex hull
-    let fill = Tensor::full_scalar(&[m], DType::F64, ct.fill_value, device)?;
-    let result = client.where_cond(&valid_mask, &result, &fill)?;
-
+    // Each query lies in the cubic opposite the vertex of its smallest weight.
+    let mut result = Tensor::full_scalar(&[m], DType::F64, ct.fill_value, device)?;
+    for i in 0..3 {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        let u = client.sub(&b[j], &b[i])?;
+        let v = client.sub(&b[k], &b[i])?;
+        let w = client.mul_scalar(&b[i], 3.0)?;
+        let (near_j, near_k, inside) = &edges[i];
+        let mut value = Tensor::zeros(&[m], DType::F64, device)?;
+        for (count, control, powers) in [
+            (1.0, &f[j], [&u, &u, &u]),
+            (3.0, near_j, [&u, &u, &v]),
+            (3.0, near_k, [&u, &v, &v]),
+            (1.0, &f[k], [&v, &v, &v]),
+            (3.0, &inward[j], [&u, &u, &w]),
+            (6.0, inside, [&u, &v, &w]),
+            (3.0, &inward[k], [&v, &v, &w]),
+            (3.0, &nearer[j], [&u, &w, &w]),
+            (3.0, &nearer[k], [&v, &w, &w]),
+            (1.0, &middle, [&w, &w, &w]),
+        ] {
+            let term = client.mul(&client.mul(powers[0], powers[1])?, powers[2])?;
+            let term = client.mul(&client.mul_scalar(&term, count)?, control)?;
+            value = client.add(&value, &term)?;
+        }
+        let here = client.mul(&client.le(&b[i], &b[j])?, &client.le(&b[i], &b[k])?)?;
+        result = client.where_cond(&client.mul(&here, &at.inside)?, &value, &result)?;
+    }
     Ok(result)
+}
+
+/// Where query points lie in a triangulation of the plane.
+pub(super) struct Located<R: Runtime<DType = DType>> {
+    /// Whether each query lies in a triangle.
+    pub inside: Tensor<R>,
+    /// The vertices of its triangle, or of any triangle if it lies in none.
+    pub vertices: [Tensor<R>; 3],
+    /// The weight of each vertex: barycentric coordinates.
+    pub weights: [Tensor<R>; 3],
+}
+
+/// Find the triangle around each of the `[m, 2]` points `xi`.
+pub(super) fn locate<R, C>(
+    client: &C,
+    tri: &Delaunay<R>,
+    xi: &Tensor<R>,
+) -> InterpolateResult<Located<R>>
+where
+    R: Runtime<DType = DType>,
+    C: ScalarOps<R> + CompareOps<R> + IndexingOps<R> + DelaunayAlgorithms<R> + RuntimeClient<R>,
+{
+    let m = xi.shape()[0];
+    let simplex =
+        client
+            .delaunay_find_simplex(tri, xi)
+            .map_err(|e| InterpolateError::NumericalError {
+                message: format!("Find simplex failed: {}", e),
+            })?;
+    let zero = Tensor::zeros(&[m], DType::I64, client.device())?;
+    let inside = client.cast(&client.ge(&simplex, &zero)?, DType::F64)?;
+    let corners = client.index_select(&tri.simplices, 0, &client.maximum(&simplex, &zero)?)?;
+    let column = |t: &Tensor<R>, i: usize| t.narrow(1, i, 1)?.contiguous()?.reshape(&[m]);
+    let vertices = [
+        column(&corners, 0)?,
+        column(&corners, 1)?,
+        column(&corners, 2)?,
+    ];
+
+    // Twice the area of the triangles that the query makes with each edge.
+    let origin = client.index_select(&tri.points, 0, &vertices[0])?;
+    let from_origin = |p: &Tensor<R>| -> InterpolateResult<[Tensor<R>; 2]> {
+        let d = client.sub(p, &origin)?;
+        Ok([column(&d, 0)?, column(&d, 1)?])
+    };
+    let d = from_origin(&client.index_select(&tri.points, 0, &vertices[1])?)?;
+    let e = from_origin(&client.index_select(&tri.points, 0, &vertices[2])?)?;
+    let q = from_origin(xi)?;
+    let cross = |a: &[Tensor<R>; 2], b: &[Tensor<R>; 2]| {
+        client.sub(&client.mul(&a[0], &b[1])?, &client.mul(&a[1], &b[0])?)
+    };
+    let area = cross(&d, &e)?;
+    let second = client.div(&cross(&q, &e)?, &area)?;
+    let third = client.div(&cross(&d, &q)?, &area)?;
+    let first = client.add_scalar(&client.neg(&client.add(&second, &third)?)?, 1.0)?;
+    Ok(Located {
+        inside,
+        vertices,
+        weights: [first, second, third],
+    })
 }
 
 // ============ Gradient estimation ============
@@ -354,18 +330,10 @@ where
         &client.mul(&ata_01, &ata_01)?,
     )?;
 
-    // Safe inverse of determinant (clamp away from zero)
-    let eps = Tensor::full_scalar(&[n], DType::F64, 1e-15, device)?;
-    let neg_eps = Tensor::full_scalar(&[n], DType::F64, -1e-15, device)?;
-    let zero = Tensor::zeros(&[n], DType::F64, device)?;
-    let det_ge_zero = client.ge(&det, &zero)?;
-    let det_safe = client.where_cond(
-        &det_ge_zero,
-        &client.maximum(&det, &eps)?,
-        &client.minimum(&det, &neg_eps)?,
-    )?;
+    // A vertex without triangles, a repeated point, gets no gradient.
     let one = Tensor::full_scalar(&[n], DType::F64, 1.0, device)?;
-    let inv_det = client.div(&one, &det_safe)?;
+    let lonely = client.eq(&det, &Tensor::zeros(&[n], DType::F64, device)?)?;
+    let inv_det = client.div(&one, &client.where_cond(&lonely, &one, &det)?)?;
 
     // Cramer's rule: gx = inv_det * (a11*b0 - a01*b1)
     //                gy = inv_det * (a00*b1 - a01*b0)

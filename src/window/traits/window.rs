@@ -106,5 +106,11 @@ pub fn validate_window_size(size: usize, op: &'static str) -> Result<()> {
             reason: format!("{op} requires size > 0"),
         });
     }
+    if Vec::<f64>::new().try_reserve_exact(size).is_err() {
+        return Err(Error::InvalidArgument {
+            arg: "size",
+            reason: format!("{op} of {size} samples does not fit in memory"),
+        });
+    }
     Ok(())
 }

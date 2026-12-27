@@ -80,22 +80,20 @@ impl Distribution for Binomial {
     }
 
     fn entropy(&self) -> f64 {
-        // No simple closed form; use sum approximation for large n
-        if self.n == 0 {
-            return 0.0;
+        if self.var() > super::NORMAL_ENTROPY_VARIANCE {
+            return 0.5 * (2.0 * std::f64::consts::PI * std::f64::consts::E * self.var()).ln();
         }
-        // For simplicity, use normal approximation entropy for large n
-        // H ≈ 0.5 * ln(2πe * npq)
-        0.5 * (2.0 * std::f64::consts::PI * std::f64::consts::E * self.var()).ln()
+        super::entropy_by_sum((self.mode() as u64).min(self.n), self.n, |k| {
+            self.log_pmf(k)
+        })
     }
 
     fn median(&self) -> f64 {
-        // Approximate: floor(np) or ceil(np)
-        (self.n as f64 * self.p).floor()
+        self.ppf(0.5).map_or(f64::NAN, |k| k as f64)
     }
 
     fn mode(&self) -> f64 {
-        ((self.n + 1) as f64 * self.p).floor()
+        (((self.n + 1) as f64 * self.p).floor()).min(self.n as f64)
     }
 
     fn skewness(&self) -> f64 {

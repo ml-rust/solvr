@@ -1,6 +1,6 @@
 //! Sparse stencil assembly for finite difference methods.
 //!
-//! Builds sparse Laplacian matrices from grid specifications.
+//! One assembler covers every dimension and every mix of boundary conditions.
 //! Stencil assembly is a one-time setup cost at API boundary.
 use crate::DType;
 
@@ -9,696 +9,199 @@ use numr::runtime::Runtime;
 use numr::sparse::CsrData;
 use numr::tensor::Tensor;
 
-use crate::pde::types::{Grid2D, Grid3D};
+use super::boundary::{GridBoundary, SideBc};
 
-/// Assemble a 2D negative Laplacian (-nabla^2) with Dirichlet BCs as CSR.
+/// The operator `-nabla^2` on a uniform grid, before boundary values are used.
 ///
-/// Boundary rows become identity rows. Interior neighbors that are boundary
-/// nodes have their contribution moved to the RHS vector.
-///
-/// This solves: -nabla^2 u = f, so the matrix is SPD for interior nodes.
-pub fn assemble_neg_laplacian_2d_dirichlet<R>(
-    grid: &Grid2D,
-    boundary_values: &[f64],
-    rhs_data: &mut [f64],
-    device: &R::Device,
-) -> Result<CsrData<R>>
-where
-    R: Runtime<DType = DType>,
-{
-    let nx = grid.nx;
-    let ny = grid.ny;
-    let n = nx * ny;
-    let dx2 = grid.dx * grid.dx;
-    let dy2 = grid.dy * grid.dy;
-
-    let is_boundary =
-        |i: usize, j: usize| -> bool { i == 0 || i == nx - 1 || j == 0 || j == ny - 1 };
-
-    let bval = |idx: usize| -> f64 {
-        if idx < boundary_values.len() {
-            boundary_values[idx]
-        } else {
-            0.0
-        }
-    };
-
-    let mut rows = Vec::with_capacity(5 * n);
-    let mut cols = Vec::with_capacity(5 * n);
-    let mut vals: Vec<f64> = Vec::with_capacity(5 * n);
-
-    for i in 0..nx {
-        for j in 0..ny {
-            let idx = i * ny + j;
-
-            if is_boundary(i, j) {
-                rows.push(idx as i64);
-                cols.push(idx as i64);
-                vals.push(1.0);
-                rhs_data[idx] = bval(idx);
-            } else {
-                let mut center = 0.0;
-
-                // Left (i-1, j)
-                let left_idx = (i - 1) * ny + j;
-                if is_boundary(i - 1, j) {
-                    rhs_data[idx] += bval(left_idx) / dx2;
-                } else {
-                    rows.push(idx as i64);
-                    cols.push(left_idx as i64);
-                    vals.push(-1.0 / dx2);
-                }
-                center += 1.0 / dx2;
-
-                // Right (i+1, j)
-                let right_idx = (i + 1) * ny + j;
-                if is_boundary(i + 1, j) {
-                    rhs_data[idx] += bval(right_idx) / dx2;
-                } else {
-                    rows.push(idx as i64);
-                    cols.push(right_idx as i64);
-                    vals.push(-1.0 / dx2);
-                }
-                center += 1.0 / dx2;
-
-                // Bottom (i, j-1)
-                let bottom_idx = i * ny + (j - 1);
-                if is_boundary(i, j - 1) {
-                    rhs_data[idx] += bval(bottom_idx) / dy2;
-                } else {
-                    rows.push(idx as i64);
-                    cols.push(bottom_idx as i64);
-                    vals.push(-1.0 / dy2);
-                }
-                center += 1.0 / dy2;
-
-                // Top (i, j+1)
-                let top_idx = i * ny + (j + 1);
-                if is_boundary(i, j + 1) {
-                    rhs_data[idx] += bval(top_idx) / dy2;
-                } else {
-                    rows.push(idx as i64);
-                    cols.push(top_idx as i64);
-                    vals.push(-1.0 / dy2);
-                }
-                center += 1.0 / dy2;
-
-                rows.push(idx as i64);
-                cols.push(idx as i64);
-                vals.push(center);
-            }
-        }
-    }
-
-    let nnz = rows.len();
-    let row_t = Tensor::<R>::from_slice(&rows, &[nnz], device)?;
-    let col_t = Tensor::<R>::from_slice(&cols, &[nnz], device)?;
-    let val_t = Tensor::<R>::from_slice(&vals, &[nnz], device)?;
-
-    // COO to CSR: sort by row, build row_ptrs
-    coo_to_csr_sorted::<R>(&row_t, &col_t, &val_t, [n, n], device)
+/// A flux `du/dn = g` enters through a ghost node: the boundary row gets
+/// `2/h^2` on the diagonal, `-2/h^2` towards its inner neighbour and `2g/h` on
+/// the right-hand side.
+pub struct Stencil {
+    /// Number of nodes.
+    pub n: usize,
+    /// Value of each node that a Dirichlet side holds.
+    pub fixed: Vec<Option<f64>>,
+    /// Right-hand side that the fluxes contribute.
+    pub flux: Vec<f64>,
+    /// Share of a full cell that belongs to each node: half per Neumann side.
+    /// Rows scaled with it form a symmetric matrix.
+    pub share: Vec<f64>,
+    /// `(row, column, value)` of the free nodes, columns of fixed ones included.
+    entries: Vec<(usize, usize, f64)>,
 }
 
-/// Assemble 2D Laplacian (not negated) as CSR for time-dependent solvers.
-///
-/// This returns L such that L*u approximates nabla^2 u.
-/// Used by heat/wave equation solvers where the sign is handled externally.
-pub fn assemble_laplacian_2d<R>(grid: &Grid2D, device: &R::Device) -> Result<CsrData<R>>
-where
-    R: Runtime<DType = DType>,
-{
-    let nx = grid.nx;
-    let ny = grid.ny;
-    let n = nx * ny;
-    let dx2 = grid.dx * grid.dx;
-    let dy2 = grid.dy * grid.dy;
+impl Stencil {
+    /// Assemble the operator for `dims` nodes at distances `steps`.
+    ///
+    /// The node of a grid index is its row-major position. Every axis needs at
+    /// least 3 nodes.
+    pub fn new(dims: &[usize], steps: &[f64], boundary: &GridBoundary) -> Self {
+        let n: usize = dims.iter().product();
+        let strides: Vec<usize> = (0..dims.len())
+            .map(|a| dims[a + 1..].iter().product())
+            .collect();
+        let at = |node: usize, axis: usize| node / strides[axis] % dims[axis];
+        // Position of a node among the nodes of a side of `axis`.
+        let on_side = |node: usize, axis: usize| {
+            node / (strides[axis] * dims[axis]) * strides[axis] + node % strides[axis]
+        };
 
-    let mut rows = Vec::with_capacity(5 * n);
-    let mut cols = Vec::with_capacity(5 * n);
-    let mut vals: Vec<f64> = Vec::with_capacity(5 * n);
-
-    for i in 0..nx {
-        for j in 0..ny {
-            let idx = i * ny + j;
-            let mut center = 0.0;
-
-            if i > 0 {
-                rows.push(idx as i64);
-                cols.push((idx - ny) as i64);
-                vals.push(1.0 / dx2);
-                center -= 1.0 / dx2;
-            }
-            if i < nx - 1 {
-                rows.push(idx as i64);
-                cols.push((idx + ny) as i64);
-                vals.push(1.0 / dx2);
-                center -= 1.0 / dx2;
-            }
-            if j > 0 {
-                rows.push(idx as i64);
-                cols.push((idx - 1) as i64);
-                vals.push(1.0 / dy2);
-                center -= 1.0 / dy2;
-            }
-            if j < ny - 1 {
-                rows.push(idx as i64);
-                cols.push((idx + 1) as i64);
-                vals.push(1.0 / dy2);
-                center -= 1.0 / dy2;
-            }
-
-            rows.push(idx as i64);
-            cols.push(idx as i64);
-            vals.push(center);
-        }
-    }
-
-    let nnz = rows.len();
-    let row_t = Tensor::<R>::from_slice(&rows, &[nnz], device)?;
-    let col_t = Tensor::<R>::from_slice(&cols, &[nnz], device)?;
-    let val_t = Tensor::<R>::from_slice(&vals, &[nnz], device)?;
-
-    coo_to_csr_sorted::<R>(&row_t, &col_t, &val_t, [n, n], device)
-}
-
-/// Assemble 3D Laplacian as CSR (7-point stencil).
-pub fn assemble_laplacian_3d<R>(grid: &Grid3D, device: &R::Device) -> Result<CsrData<R>>
-where
-    R: Runtime<DType = DType>,
-{
-    let nx = grid.nx;
-    let ny = grid.ny;
-    let nz = grid.nz;
-    let n = nx * ny * nz;
-    let nyz = ny * nz;
-    let dx2 = grid.dx * grid.dx;
-    let dy2 = grid.dy * grid.dy;
-    let dz2 = grid.dz * grid.dz;
-
-    let mut rows = Vec::with_capacity(7 * n);
-    let mut cols = Vec::with_capacity(7 * n);
-    let mut vals: Vec<f64> = Vec::with_capacity(7 * n);
-
-    for i in 0..nx {
-        for j in 0..ny {
-            for k in 0..nz {
-                let idx = i * nyz + j * nz + k;
-                let mut center = 0.0;
-
-                if i > 0 {
-                    rows.push(idx as i64);
-                    cols.push((idx - nyz) as i64);
-                    vals.push(1.0 / dx2);
-                    center -= 1.0 / dx2;
+        let mut fixed = vec![None; n];
+        for &(axis, end) in &boundary.order {
+            if let SideBc::Dirichlet(values) = &boundary.sides[axis][end] {
+                let edge = end * (dims[axis] - 1);
+                for node in (0..n).filter(|&node| at(node, axis) == edge) {
+                    fixed[node] = Some(values[on_side(node, axis)]);
                 }
-                if i < nx - 1 {
-                    rows.push(idx as i64);
-                    cols.push((idx + nyz) as i64);
-                    vals.push(1.0 / dx2);
-                    center -= 1.0 / dx2;
-                }
-                if j > 0 {
-                    rows.push(idx as i64);
-                    cols.push((idx - nz) as i64);
-                    vals.push(1.0 / dy2);
-                    center -= 1.0 / dy2;
-                }
-                if j < ny - 1 {
-                    rows.push(idx as i64);
-                    cols.push((idx + nz) as i64);
-                    vals.push(1.0 / dy2);
-                    center -= 1.0 / dy2;
-                }
-                if k > 0 {
-                    rows.push(idx as i64);
-                    cols.push((idx - 1) as i64);
-                    vals.push(1.0 / dz2);
-                    center -= 1.0 / dz2;
-                }
-                if k < nz - 1 {
-                    rows.push(idx as i64);
-                    cols.push((idx + 1) as i64);
-                    vals.push(1.0 / dz2);
-                    center -= 1.0 / dz2;
-                }
-
-                rows.push(idx as i64);
-                cols.push(idx as i64);
-                vals.push(center);
             }
         }
-    }
 
-    let nnz = rows.len();
-    let row_t = Tensor::<R>::from_slice(&rows, &[nnz], device)?;
-    let col_t = Tensor::<R>::from_slice(&cols, &[nnz], device)?;
-    let val_t = Tensor::<R>::from_slice(&vals, &[nnz], device)?;
-
-    coo_to_csr_sorted::<R>(&row_t, &col_t, &val_t, [n, n], device)
-}
-
-// ============================================================================
-// General (per-side) BC stencil
-// ============================================================================
-
-/// Per-side boundary condition for the general Poisson assembler.
-///
-/// Used by [`assemble_neg_laplacian_2d_mixed`] to express any combination of
-/// Dirichlet, Neumann, and Periodic conditions across the four grid sides.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SideBc {
-    /// Fixed value (supplied per node via `dirichlet_values`).
-    Dirichlet,
-    /// Fixed outward normal derivative `du/dn = g`.
-    Neumann(f64),
-    /// Periodic wrap-around (must be paired with the opposite side).
-    Periodic,
-}
-
-/// Assemble a 2D negative Laplacian (-nabla^2) with arbitrary per-side BCs.
-///
-/// This is the single general assembler underpinning every non-pure-Dirichlet
-/// Poisson configuration: uniform Neumann, uniform Periodic, and any
-/// heterogeneous (mixed) per-side combination are all handled here.
-///
-/// `sides` = `[left, right, bottom, top]`. `dirichlet_values` is a flat
-/// `[nx*ny]` row-major array giving the fixed value at each node lying on a
-/// Dirichlet side (entries for non-Dirichlet nodes are ignored).
-///
-/// Per-node discretisation of `(i, j)`:
-/// - **Dirichlet dominance**: a node on any Dirichlet side becomes an identity
-///   row `u = dirichlet_values[idx]`. A fixed value overrides flux/periodicity,
-///   so corners shared between a Dirichlet side and another side resolve
-///   deterministically to Dirichlet.
-/// - **Neumann** side (`du/dn = g`, second-order ghost-node elimination): the
-///   boundary row gets `+2/h^2` on the diagonal and `-2/h^2` toward its single
-///   interior neighbour, with `+2g/h` added to the RHS.
-/// - **Periodic** side: the missing neighbour wraps to the opposite edge with
-///   the standard `-1/h^2` coefficient.
-/// - A neighbour that is itself a Dirichlet node contributes its known value to
-///   the RHS instead of producing a matrix entry.
-///
-/// Periodic sides MUST be paired (left&right, or bottom&top); the caller is
-/// responsible for validating this.
-///
-/// A configuration with no Dirichlet side (all Neumann/Periodic) yields a
-/// singular system (solution defined up to an additive constant); the caller
-/// must fix the gauge before solving.
-pub fn assemble_neg_laplacian_2d_mixed<R>(
-    grid: &Grid2D,
-    sides: &[SideBc; 4],
-    dirichlet_values: &[f64],
-    rhs_data: &mut [f64],
-    device: &R::Device,
-) -> Result<CsrData<R>>
-where
-    R: Runtime<DType = DType>,
-{
-    let nx = grid.nx;
-    let ny = grid.ny;
-    let n = nx * ny;
-    let dx = grid.dx;
-    let dy = grid.dy;
-    let dx2 = dx * dx;
-    let dy2 = dy * dy;
-    let [s_left, s_right, s_bottom, s_top] = *sides;
-
-    // A node is a fixed-value (Dirichlet) node iff it lies on any Dirichlet side.
-    let is_dir = |i: usize, j: usize| -> bool {
-        (i == 0 && s_left == SideBc::Dirichlet)
-            || (i == nx - 1 && s_right == SideBc::Dirichlet)
-            || (j == 0 && s_bottom == SideBc::Dirichlet)
-            || (j == ny - 1 && s_top == SideBc::Dirichlet)
-    };
-    let dval = |idx: usize| -> f64 { dirichlet_values.get(idx).copied().unwrap_or(0.0) };
-
-    let mut rows: Vec<i64> = Vec::with_capacity(5 * n);
-    let mut cols: Vec<i64> = Vec::with_capacity(5 * n);
-    let mut vals: Vec<f64> = Vec::with_capacity(5 * n);
-
-    // Add a standard (coefficient -1/h^2) neighbour at grid position `(ni, nj)`.
-    // If that neighbour is a Dirichlet node its known value is folded into the
-    // RHS; otherwise a matrix entry is emitted. The centre coefficient grows by
-    // 1/h^2 either way.
-    #[allow(clippy::too_many_arguments)]
-    fn add_neighbour(
-        ni: usize,
-        nj: usize,
-        ny: usize,
-        inv_h2: f64,
-        idx: usize,
-        is_dir: &impl Fn(usize, usize) -> bool,
-        dval: &impl Fn(usize) -> f64,
-        rows: &mut Vec<i64>,
-        cols: &mut Vec<i64>,
-        vals: &mut Vec<f64>,
-        rhs_data: &mut [f64],
-        center: &mut f64,
-    ) {
-        let nb = ni * ny + nj;
-        if is_dir(ni, nj) {
-            rhs_data[idx] += dval(nb) * inv_h2;
-        } else {
-            rows.push(idx as i64);
-            cols.push(nb as i64);
-            vals.push(-inv_h2);
-        }
-        *center += inv_h2;
-    }
-
-    let inv_dx2 = 1.0 / dx2;
-    let inv_dy2 = 1.0 / dy2;
-
-    for i in 0..nx {
-        for j in 0..ny {
-            let idx = i * ny + j;
-
-            // Dirichlet dominance: identity row u = dirichlet_values[idx].
-            if is_dir(i, j) {
-                rows.push(idx as i64);
-                cols.push(idx as i64);
-                vals.push(1.0);
-                rhs_data[idx] = dval(idx);
+        let mut flux = vec![0.0; n];
+        let mut share = vec![1.0; n];
+        let mut entries = Vec::with_capacity((2 * dims.len() + 1) * n);
+        for node in 0..n {
+            if fixed[node].is_some() {
                 continue;
             }
-
-            let on_left = i == 0;
-            let on_right = i == nx - 1;
-            let on_bottom = j == 0;
-            let on_top = j == ny - 1;
-            let mut center = 0.0f64;
-
-            // ---- x-axis ----
-            if on_left {
-                if let SideBc::Neumann(g) = s_left {
-                    // Ghost-node fully accounts for the x-direction at this node.
-                    center += 2.0 / dx2;
-                    let nb = (i + 1) * ny + j;
-                    if is_dir(i + 1, j) {
-                        rhs_data[idx] += (2.0 / dx2) * dval(nb);
-                    } else {
-                        rows.push(idx as i64);
-                        cols.push(nb as i64);
-                        vals.push(-2.0 / dx2);
+            let mut centre = 0.0;
+            for axis in 0..dims.len() {
+                let (h, stride) = (steps[axis], strides[axis]);
+                let (i, last) = (at(node, axis), dims[axis] - 1);
+                let weight = 1.0 / (h * h);
+                centre += 2.0 * weight;
+                let inner = [
+                    (i > 0).then(|| node.wrapping_sub(stride)),
+                    (i < last).then_some(node + stride),
+                ];
+                for end in 0..2 {
+                    match (inner[end], &boundary.sides[axis][end]) {
+                        (Some(next), _) => entries.push((node, next, -weight)),
+                        (None, SideBc::Neumann(g)) => {
+                            // The ghost node mirrors the inner neighbour.
+                            if let Some(next) = inner[1 - end] {
+                                entries.push((node, next, -weight));
+                            }
+                            flux[node] += 2.0 * g[on_side(node, axis)] / h;
+                            share[node] *= 0.5;
+                        }
+                        (None, _) => {
+                            let next = if end == 0 {
+                                node + last * stride
+                            } else {
+                                node - last * stride
+                            };
+                            entries.push((node, next, -weight));
+                        }
                     }
-                    rhs_data[idx] += 2.0 * g / dx;
-                } else {
-                    // Periodic left edge: wrap to i = nx-1, plus the normal right neighbour.
-                    add_neighbour(
-                        nx - 1,
-                        j,
-                        ny,
-                        inv_dx2,
-                        idx,
-                        &is_dir,
-                        &dval,
-                        &mut rows,
-                        &mut cols,
-                        &mut vals,
-                        rhs_data,
-                        &mut center,
-                    );
-                    add_neighbour(
-                        i + 1,
-                        j,
-                        ny,
-                        inv_dx2,
-                        idx,
-                        &is_dir,
-                        &dval,
-                        &mut rows,
-                        &mut cols,
-                        &mut vals,
-                        rhs_data,
-                        &mut center,
-                    );
                 }
-            } else if on_right {
-                if let SideBc::Neumann(g) = s_right {
-                    center += 2.0 / dx2;
-                    let nb = (i - 1) * ny + j;
-                    if is_dir(i - 1, j) {
-                        rhs_data[idx] += (2.0 / dx2) * dval(nb);
-                    } else {
-                        rows.push(idx as i64);
-                        cols.push(nb as i64);
-                        vals.push(-2.0 / dx2);
-                    }
-                    rhs_data[idx] += 2.0 * g / dx;
-                } else {
-                    // Periodic right edge: normal left neighbour, plus wrap to i = 0.
-                    add_neighbour(
-                        i - 1,
-                        j,
-                        ny,
-                        inv_dx2,
-                        idx,
-                        &is_dir,
-                        &dval,
-                        &mut rows,
-                        &mut cols,
-                        &mut vals,
-                        rhs_data,
-                        &mut center,
-                    );
-                    add_neighbour(
-                        0,
-                        j,
-                        ny,
-                        inv_dx2,
-                        idx,
-                        &is_dir,
-                        &dval,
-                        &mut rows,
-                        &mut cols,
-                        &mut vals,
-                        rhs_data,
-                        &mut center,
-                    );
-                }
-            } else {
-                // Interior in x: both neighbours.
-                add_neighbour(
-                    i - 1,
-                    j,
-                    ny,
-                    inv_dx2,
-                    idx,
-                    &is_dir,
-                    &dval,
-                    &mut rows,
-                    &mut cols,
-                    &mut vals,
-                    rhs_data,
-                    &mut center,
-                );
-                add_neighbour(
-                    i + 1,
-                    j,
-                    ny,
-                    inv_dx2,
-                    idx,
-                    &is_dir,
-                    &dval,
-                    &mut rows,
-                    &mut cols,
-                    &mut vals,
-                    rhs_data,
-                    &mut center,
-                );
             }
-
-            // ---- y-axis ----
-            if on_bottom {
-                if let SideBc::Neumann(g) = s_bottom {
-                    center += 2.0 / dy2;
-                    let nb = i * ny + (j + 1);
-                    if is_dir(i, j + 1) {
-                        rhs_data[idx] += (2.0 / dy2) * dval(nb);
-                    } else {
-                        rows.push(idx as i64);
-                        cols.push(nb as i64);
-                        vals.push(-2.0 / dy2);
-                    }
-                    rhs_data[idx] += 2.0 * g / dy;
-                } else {
-                    add_neighbour(
-                        i,
-                        ny - 1,
-                        ny,
-                        inv_dy2,
-                        idx,
-                        &is_dir,
-                        &dval,
-                        &mut rows,
-                        &mut cols,
-                        &mut vals,
-                        rhs_data,
-                        &mut center,
-                    );
-                    add_neighbour(
-                        i,
-                        j + 1,
-                        ny,
-                        inv_dy2,
-                        idx,
-                        &is_dir,
-                        &dval,
-                        &mut rows,
-                        &mut cols,
-                        &mut vals,
-                        rhs_data,
-                        &mut center,
-                    );
-                }
-            } else if on_top {
-                if let SideBc::Neumann(g) = s_top {
-                    center += 2.0 / dy2;
-                    let nb = i * ny + (j - 1);
-                    if is_dir(i, j - 1) {
-                        rhs_data[idx] += (2.0 / dy2) * dval(nb);
-                    } else {
-                        rows.push(idx as i64);
-                        cols.push(nb as i64);
-                        vals.push(-2.0 / dy2);
-                    }
-                    rhs_data[idx] += 2.0 * g / dy;
-                } else {
-                    add_neighbour(
-                        i,
-                        j - 1,
-                        ny,
-                        inv_dy2,
-                        idx,
-                        &is_dir,
-                        &dval,
-                        &mut rows,
-                        &mut cols,
-                        &mut vals,
-                        rhs_data,
-                        &mut center,
-                    );
-                    add_neighbour(
-                        i,
-                        0,
-                        ny,
-                        inv_dy2,
-                        idx,
-                        &is_dir,
-                        &dval,
-                        &mut rows,
-                        &mut cols,
-                        &mut vals,
-                        rhs_data,
-                        &mut center,
-                    );
-                }
-            } else {
-                add_neighbour(
-                    i,
-                    j - 1,
-                    ny,
-                    inv_dy2,
-                    idx,
-                    &is_dir,
-                    &dval,
-                    &mut rows,
-                    &mut cols,
-                    &mut vals,
-                    rhs_data,
-                    &mut center,
-                );
-                add_neighbour(
-                    i,
-                    j + 1,
-                    ny,
-                    inv_dy2,
-                    idx,
-                    &is_dir,
-                    &dval,
-                    &mut rows,
-                    &mut cols,
-                    &mut vals,
-                    rhs_data,
-                    &mut center,
-                );
-            }
-
-            rows.push(idx as i64);
-            cols.push(idx as i64);
-            vals.push(center);
+            entries.push((node, node, centre));
+        }
+        Self {
+            n,
+            fixed,
+            flux,
+            share,
+            entries,
         }
     }
 
-    coo_to_csr_unsorted::<R>(&rows, &cols, &vals, [n, n], device)
+    /// Whether some node has a given value. Without one, solutions of the
+    /// steady problem are only defined up to a constant.
+    pub fn is_anchored(&self) -> bool {
+        self.fixed.iter().any(Option::is_some)
+    }
+
+    /// The system `A u = b` of `-nabla^2 u = f`, symmetric positive definite.
+    ///
+    /// Fixed nodes have identity rows and their values move to the right-hand
+    /// side. Without fixed nodes, the first one is held at zero after the mean
+    /// of the source and the fluxes was removed, since no solution balances it.
+    pub fn steady<R: Runtime<DType = DType>>(
+        &self,
+        f: &[f64],
+        device: &R::Device,
+    ) -> Result<(CsrData<R>, Tensor<R>)> {
+        let mut rhs: Vec<f64> = (0..self.n)
+            .map(|i| self.share[i] * (f[i] + self.flux[i]))
+            .collect();
+        let mut fixed = self.fixed.clone();
+        if !self.is_anchored() {
+            let mean = rhs.iter().sum::<f64>() / self.share.iter().sum::<f64>();
+            for (r, s) in rhs.iter_mut().zip(&self.share) {
+                *r -= mean * s;
+            }
+            fixed[0] = Some(0.0);
+        }
+        let mut entries = Vec::with_capacity(self.entries.len() + self.n);
+        for &(row, column, value) in &self.entries {
+            if fixed[row].is_some() {
+                continue;
+            }
+            let value = value * self.share[row];
+            match fixed[column] {
+                Some(held) => rhs[row] -= value * held,
+                None => entries.push((row, column, value)),
+            }
+        }
+        for (i, held) in fixed.iter().enumerate() {
+            if let Some(held) = held {
+                rhs[i] = *held;
+                entries.push((i, i, 1.0));
+            }
+        }
+        Ok((
+            to_csr(entries, self.n, device)?,
+            Tensor::from_slice(&rhs, &[self.n], device)?,
+        ))
+    }
+
+    /// `L` and `g` such that `nabla^2 u = L u + g` at the free nodes. Both are
+    /// zero at the fixed ones.
+    pub fn laplacian<R: Runtime<DType = DType>>(
+        &self,
+        device: &R::Device,
+    ) -> Result<(CsrData<R>, Vec<f64>)> {
+        let mut offset = self.flux.clone();
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for &(row, column, value) in &self.entries {
+            match self.fixed[column] {
+                Some(held) => offset[row] -= value * held,
+                None => entries.push((row, column, -value)),
+            }
+        }
+        Ok((to_csr(entries, self.n, device)?, offset))
+    }
 }
 
-/// Convert unsorted COO data to CSR format (sorts by row then column).
-fn coo_to_csr_unsorted<R: Runtime<DType = DType>>(
-    row_vec: &[i64],
-    col_vec: &[i64],
-    val_vec: &[f64],
-    shape: [usize; 2],
+/// Build a square CSR matrix, adding up repeated entries.
+pub(super) fn to_csr<R: Runtime<DType = DType>>(
+    mut entries: Vec<(usize, usize, f64)>,
+    n: usize,
     device: &R::Device,
 ) -> Result<CsrData<R>> {
-    let [nrows, _ncols] = shape;
-    let nnz = row_vec.len();
-
-    // Sort by (row, col)
-    let mut order: Vec<usize> = (0..nnz).collect();
-    order.sort_by_key(|&k| (row_vec[k], col_vec[k]));
-
-    let mut sorted_rows = vec![0i64; nnz];
-    let mut sorted_cols = vec![0i64; nnz];
-    let mut sorted_vals = vec![0.0f64; nnz];
-    for (dst, &src) in order.iter().enumerate() {
-        sorted_rows[dst] = row_vec[src];
-        sorted_cols[dst] = col_vec[src];
-        sorted_vals[dst] = val_vec[src];
+    entries.sort_by_key(|e| (e.0, e.1));
+    entries.dedup_by(|next, kept| {
+        let same = (next.0, next.1) == (kept.0, kept.1);
+        if same {
+            kept.2 += next.2;
+        }
+        same
+    });
+    let mut row_ptrs = vec![0i64; n + 1];
+    for e in &entries {
+        row_ptrs[e.0 + 1] += 1;
     }
-
-    let mut row_ptrs = vec![0i64; nrows + 1];
-    for &r in &sorted_rows {
-        row_ptrs[r as usize + 1] += 1;
+    for i in 0..n {
+        row_ptrs[i + 1] += row_ptrs[i];
     }
-    for i in 1..=nrows {
-        row_ptrs[i] += row_ptrs[i - 1];
-    }
-    debug_assert_eq!(row_ptrs[nrows] as usize, nnz);
-
-    let rp_tensor = Tensor::<R>::from_slice(&row_ptrs, &[nrows + 1], device)?;
-    let col_tensor = Tensor::<R>::from_slice(&sorted_cols, &[nnz], device)?;
-    let val_tensor = Tensor::<R>::from_slice(&sorted_vals, &[nnz], device)?;
-
-    CsrData::new(rp_tensor, col_tensor, val_tensor, shape)
-}
-
-/// Convert already-sorted COO data to CSR format.
-///
-/// The stencil assembly produces entries sorted by row (and within each row by column),
-/// so we can build row_ptrs directly without a general sort.
-fn coo_to_csr_sorted<R: Runtime<DType = DType>>(
-    row_indices: &Tensor<R>,
-    col_indices: &Tensor<R>,
-    values: &Tensor<R>,
-    shape: [usize; 2],
-    device: &R::Device,
-) -> Result<CsrData<R>> {
-    let [nrows, _ncols] = shape;
-    let rows_vec: Vec<i64> = row_indices.to_vec();
-    let nnz = rows_vec.len();
-
-    // Build row_ptrs
-    let mut row_ptrs = vec![0i64; nrows + 1];
-    for &r in &rows_vec {
-        row_ptrs[r as usize + 1] += 1;
-    }
-    // Cumulative sum
-    for i in 1..=nrows {
-        row_ptrs[i] += row_ptrs[i - 1];
-    }
-    debug_assert_eq!(row_ptrs[nrows] as usize, nnz);
-
-    let rp_tensor = Tensor::<R>::from_slice(&row_ptrs, &[nrows + 1], device)?;
-    CsrData::new(rp_tensor, col_indices.clone(), values.clone(), shape)
+    let nnz = entries.len();
+    let columns: Vec<i64> = entries.iter().map(|e| e.1 as i64).collect();
+    let values: Vec<f64> = entries.iter().map(|e| e.2).collect();
+    CsrData::new(
+        Tensor::from_slice(&row_ptrs, &[n + 1], device)?,
+        Tensor::from_slice(&columns, &[nnz], device)?,
+        Tensor::from_slice(&values, &[nnz], device)?,
+        [n, n],
+    )
 }

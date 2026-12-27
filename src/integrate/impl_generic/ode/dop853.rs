@@ -77,14 +77,14 @@ const A107: f64 = 1.52792336328824235832596922938e+01;
 const A108: f64 = -3.32882109689848629194453265587e+01;
 const A109: f64 = -2.03312017085086261358222928593e-02;
 
-const A111: f64 = -9.37142430085987325717040528057e-01;
+const A111: f64 = -9.37142430085987325717040216580e-01;
 const A114: f64 = 5.18637242884406370830023853209e+00;
 const A115: f64 = 1.09143734899672957818500254654e+00;
 const A116: f64 = -8.14978701074692612513997267357e+00;
 const A117: f64 = -1.85200656599969598641566180701e+01;
 const A118: f64 = 2.27394870993505042818970056734e+01;
 const A119: f64 = 2.49360555267965238987089396762e+00;
-const A1110: f64 = -3.01726999341168153929447817486e+00;
+const A1110: f64 = -3.04676447189821950038236690220e+00;
 
 const A121: f64 = 2.27331014751653820792359768449e+00;
 const A124: f64 = -1.05344954667372501984066689879e+01;
@@ -101,7 +101,7 @@ const B1: f64 = 5.42937341165687622380535766363e-02;
 const B6: f64 = 4.45031289275240888144113950566e+00;
 const B7: f64 = 1.89151789931450038304281599044e+00;
 const B8: f64 = -5.80120396001058478146721142270e+00;
-const B9: f64 = 3.11168072561590417690755489127e-01;
+const B9: f64 = 3.11164366957819894408916062370e-01;
 const B10: f64 = -1.52160949662516078556178806805e-01;
 const B11: f64 = 2.01365400804030348374776537501e-01;
 const B12: f64 = 4.47106157277725905176885569043e-02;
@@ -116,19 +116,11 @@ const E510: f64 = 0.3341791187130174790297318841e+00;
 const E511: f64 = 0.8192320648511571246570742613e-01;
 const E512: f64 = -0.2235530786388629525884427845e-01;
 
-// 3rd order error weights (for stiff detection - reserved for future use)
-#[allow(dead_code)]
-const E31: f64 = 0.244094488188976377952755905512e+00;
-#[allow(dead_code)]
-const E36: f64 = -0.733846688281611857341361741547e+01;
-#[allow(dead_code)]
-const E37: f64 = 0.283838479716792063785675431827e+01;
-#[allow(dead_code)]
-const E38: f64 = -0.248811461997166764192642586468e+01;
-#[allow(dead_code)]
-const E39: f64 = 0.228159825512880810935216072256e+01;
-#[allow(dead_code)]
-const E310: f64 = -0.125000000000000000000000000000e+00;
+// 3rd order error weights: the 8th order weights less those of a 3rd order
+// solution from stages 1, 9 and 12
+const E31: f64 = B1 - 0.244094488188976377952755905512e+00;
+const E39: f64 = B9 - 0.733846688281611857341361741547e+00;
+const E312: f64 = B12 - 0.220588235294117647058823529412e-01;
 
 // Step size controller parameters
 const SAFETY: f64 = 0.9;
@@ -157,6 +149,31 @@ where
         }
     }
     Ok(result)
+}
+
+/// Hairer's error estimate: the 5th order one, weighed down where the 3rd order
+/// one shows that it is pessimistic.
+fn combined_error<R, C>(
+    client: &C,
+    y_new: &Tensor<R>,
+    y_err5: &Tensor<R>,
+    y_err3: &Tensor<R>,
+    y_old: &Tensor<R>,
+    options: &ODEOptions,
+) -> Result<Tensor<R>>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
+{
+    let norm = |err: &Tensor<R>| -> Result<Tensor<R>> {
+        let norm = compute_error(client, y_new, err, y_old, options.rtol, options.atol)?;
+        client.mul(&norm, &norm)
+    };
+    let (fifth, third) = (norm(y_err5)?, norm(y_err3)?);
+    let both = client.add(&fifth, &client.mul_scalar(&third, 0.01)?)?;
+    // Both are zero when nothing changes.
+    let root = client.sqrt(&client.add_scalar(&both, f64::MIN_POSITIVE)?)?;
+    client.div(&fifth, &root)
 }
 
 /// Dormand-Prince 8(5,3) method using tensor operations.
@@ -440,13 +457,21 @@ where
             &h,
         )?;
 
-        // Also include k13 contribution (treating it as the continuation)
-        // The error estimate uses the embedded formula
-        let error = compute_error(client, &y_new, &y_err5, &y, options.rtol, options.atol)
+        // 3rd order error estimate
+        let y_err3 = weighted_sum_12(
+            client,
+            &[
+                &k1, &k2, &k3, &k4, &k5, &k6, &k7, &k8, &k9, &k10, &k11, &k12,
+            ],
+            &[E31, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, E39, 0.0, 0.0, E312],
+            &h,
+        )?;
+
+        let error = combined_error(client, &y_new, &y_err5, &y_err3, &y, options)
             .map_err(to_integrate_err)?;
 
-        // Compute step factor (stays on device)
-        let factor = compute_step_factor(client, &error, 8, SAFETY, MIN_FACTOR, MAX_FACTOR)
+        // Compute step factor (stays on device). The combined estimate is of 7th order.
+        let factor = compute_step_factor(client, &error, 7, SAFETY, MIN_FACTOR, MAX_FACTOR)
             .map_err(to_integrate_err)?;
 
         // Compute acceptance indicator (stays on device)

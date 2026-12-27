@@ -5,6 +5,7 @@
 //! 2. The sliding window pattern doesn't map well to GPU SIMD
 //! 3. Efficient median algorithms (running median) are sequential
 
+use crate::common::host_vec;
 use crate::signal::traits::medfilt::MedianFilterAlgorithms;
 use numr::error::{Error, Result};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -58,7 +59,7 @@ fn medfilt_cpu(x: &Tensor<CpuRuntime>, kernel_size: usize) -> Result<Tensor<CpuR
     }
 
     // CPU-specific: extract data for processing
-    let data: Vec<f64> = x.to_vec();
+    let data: Vec<f64> = host_vec(x)?;
     let half = kernel_size / 2;
 
     let mut result = Vec::with_capacity(n);
@@ -120,7 +121,7 @@ fn medfilt2d_cpu(
     }
 
     // CPU-specific: extract data for processing
-    let data: Vec<f64> = x.to_vec();
+    let data: Vec<f64> = host_vec(x)?;
     let half_h = kh / 2;
     let half_w = kw / 2;
 
@@ -151,76 +152,23 @@ fn medfilt2d_cpu(
     Tensor::from_slice(&result, &[height, width], device)
 }
 
-/// Compute median of a slice using quickselect algorithm.
-/// O(n) on average, better than O(n log n) for full sorting.
-/// Note: This modifies the input slice in place.
+/// The median, the mean of the two middle values when their number is even.
+/// Reorders `data`.
 fn compute_median(data: &mut [f64]) -> f64 {
     let n = data.len();
     if n == 0 {
         return 0.0;
     }
-    if n == 1 {
-        return data[0];
+    let (below, &mut upper, _) = data.select_nth_unstable_by(n / 2, f64::total_cmp);
+    if n % 2 == 1 {
+        return upper;
     }
-
-    // For small arrays, just sort (more efficient than quickselect overhead)
-    if n <= 9 {
-        data.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        return data[n / 2];
-    }
-
-    // Use quickselect for larger arrays
-    let mid = n / 2;
-    quickselect(data, mid)
-}
-
-/// Quickselect algorithm to find k-th smallest element.
-/// Note: This modifies the input slice in place.
-fn quickselect(data: &mut [f64], k: usize) -> f64 {
-    let n = data.len();
-    if n == 1 {
-        return data[0];
-    }
-
-    // Use median-of-three pivot selection
-    let mid = n / 2;
-    let pivot_idx = if data[0] <= data[mid] {
-        if data[mid] <= data[n - 1] {
-            mid
-        } else if data[0] <= data[n - 1] {
-            n - 1
-        } else {
-            0
-        }
-    } else if data[0] <= data[n - 1] {
-        0
-    } else if data[mid] <= data[n - 1] {
-        n - 1
-    } else {
-        mid
-    };
-
-    // Partition around pivot
-    data.swap(pivot_idx, n - 1);
-    let pivot = data[n - 1];
-
-    let mut store_idx = 0;
-    for i in 0..n - 1 {
-        if data[i] < pivot {
-            data.swap(i, store_idx);
-            store_idx += 1;
-        }
-    }
-    data.swap(store_idx, n - 1);
-
-    // Recurse on appropriate partition
-    if k == store_idx {
-        data[store_idx]
-    } else if k < store_idx {
-        quickselect(&mut data[..store_idx], k)
-    } else {
-        quickselect(&mut data[store_idx + 1..], k - store_idx - 1)
-    }
+    let lower = below
+        .iter()
+        .copied()
+        .max_by(f64::total_cmp)
+        .unwrap_or(upper);
+    (lower + upper) / 2.0
 }
 
 #[cfg(test)]

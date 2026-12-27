@@ -2,6 +2,7 @@
 //!
 //! Algorithm: dual transform → convex hull → solve linear systems for vertices.
 
+use crate::common::host_vec;
 use crate::spatial::impl_generic::convex_hull::convex_hull_impl;
 use crate::spatial::traits::halfspace_intersection::HalfspaceIntersection;
 use crate::spatial::validate_points_dtype;
@@ -80,7 +81,7 @@ where
         let zero = Tensor::<R>::zeros(&[], dtype, device)?;
         let violated_raw = client.ge(&vals, &zero)?;
         let violated = client.cast(&violated_raw, DType::U8)?;
-        let violated_data: Vec<u8> = violated.to_vec();
+        let violated_data: Vec<u8> = host_vec(&violated)?;
         let idx = violated_data.iter().position(|&v| v > 0).unwrap_or(0);
         let val_at_idx: f64 = vals.narrow(0, idx, 1)?.item::<f64>()?;
         return Err(Error::InvalidArgument {
@@ -108,8 +109,8 @@ where
     // The primal vertex is the intersection of the d corresponding halfplanes.
     // This topological traversal + small d×d solves requires CPU-side logic
     // (same pattern as voronoi_from_delaunay_impl).
-    let simplices_data: Vec<i64> = hull.simplices.to_vec();
-    let hs_data: Vec<f64> = halfspaces.to_vec();
+    let simplices_data: Vec<i64> = host_vec(&hull.simplices)?;
+    let hs_data: Vec<f64> = host_vec(halfspaces)?;
     let n_simplices = hull.simplices.shape()[0];
     let simplex_dim = hull.simplices.shape()[1];
 
@@ -147,7 +148,7 @@ where
 
         match LinalgOps::solve(client, &a_tensor, &b_tensor) {
             Ok(x) => {
-                let x_data: Vec<f64> = x.to_vec::<f64>();
+                let x_data: Vec<f64> = host_vec::<f64, _>(&x)?;
                 primal_vertices.extend_from_slice(&x_data[..d]);
             }
             Err(_) => {

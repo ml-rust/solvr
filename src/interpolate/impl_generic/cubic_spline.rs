@@ -51,6 +51,10 @@ where
     let dy = client.sub(&y_hi, &y_lo)?;
     let slopes = client.div(&dy, &h)?;
 
+    if n == 2 {
+        return two_point_spline(client, y, &h, &slopes, boundary);
+    }
+
     // Interior diagonals (rows 1..n-2):
     // main[i] = 2*(h[i-1] + h[i])  for i=1..n-2  → computed from h[0:n-2] + h[1:n-1]
     // upper[i] = h[i]              for i=1..n-2  → h[1:n-1]
@@ -109,6 +113,34 @@ where
     Ok((a_tensor, b_tensor, c_tensor, d_tensor))
 }
 
+/// The spline over a single interval: a line, or the cubic with the given end slopes.
+fn two_point_spline<R, C>(
+    client: &C,
+    y: &Tensor<R>,
+    h: &Tensor<R>,
+    slope: &Tensor<R>,
+    boundary: &SplineBoundary,
+) -> InterpolateResult<SplineCoefficients<R>>
+where
+    R: Runtime<DType = DType>,
+    C: ScalarOps<R> + RuntimeClient<R>,
+{
+    let device = client.device();
+    let SplineBoundary::Clamped { left, right } = boundary else {
+        let zero = |len: usize| Tensor::zeros(&[len], DType::F64, device);
+        return Ok((y.clone(), slope.contiguous()?, zero(2)?, zero(1)?));
+    };
+    // c at both ends from the tridiagonal system 2 c0 + c1 = 3 (s - left) / h,
+    // c0 + 2 c1 = 3 (right - s) / h.
+    let first = client.div(&client.add_scalar(slope, -left)?, h)?;
+    let last = client.div(&client.add_scalar(&client.neg(slope)?, *right)?, h)?;
+    let c0 = client.sub(&client.mul_scalar(&first, 2.0)?, &last)?;
+    let c1 = client.sub(&client.mul_scalar(&last, 2.0)?, &first)?;
+    let d = client.div(&client.sub(&c1, &c0)?, &client.mul_scalar(h, 3.0)?)?;
+    let b = Tensor::full_scalar(&[1], DType::F64, *left, device)?;
+    Ok((y.clone(), b, client.cat(&[&c0, &c1], 0)?, d))
+}
+
 /// Build the boundary-dependent diagonal vectors and rhs (fully on-device).
 fn build_boundary_diagonals<R, C>(
     client: &C,
@@ -158,52 +190,37 @@ where
             Ok((main, upper, lower, rhs))
         }
         SplineBoundary::NotAKnot => {
-            if n < 4 {
-                // Fall back to natural for small n
+            if n == 3 {
+                // One parabola: the same curvature everywhere.
+                let minus = Tensor::full_scalar(&[1], DType::F64, -1.0, device)?;
                 let main = client.cat(&[&one, main_interior, &one], 0)?;
-                let upper = client.cat(&[&zero_1, &h_hi_int], 0)?;
-                let lower = client.cat(&[&h_lo_int, &zero_1], 0)?;
+                let upper = client.cat(&[&minus, &h_hi_int], 0)?;
+                let lower = client.cat(&[&h_lo_int, &minus], 0)?;
                 let rhs = client.cat(&[&zero_1, rhs_interior, &zero_1], 0)?;
-                Ok((main, upper, lower, rhs))
-            } else {
-                // Not-a-knot boundary conditions
-                let h0 = h.narrow(0, 0, 1)?.contiguous()?;
-                let h1 = h.narrow(0, 1, 1)?.contiguous()?;
-                let hn3 = h.narrow(0, n - 3, 1)?.contiguous()?;
-                let hn2 = h.narrow(0, n - 2, 1)?.contiguous()?;
-
-                // Main diagonal: [h1²*h0, interior..., hn3²*hn2]
-                let h1_sq = client.mul(&h1, &h1)?;
-                let main_first = client.mul(&h1_sq, &h0)?;
-                let hn3_sq = client.mul(&hn3, &hn3)?;
-                let main_last = client.mul(&hn3_sq, &hn2)?;
-                let main = client.cat(&[&main_first, main_interior, &main_last], 0)?;
-
-                // Upper: [-(h0²*h1 + h1²*h0), interior h values...]
-                let h0_sq = client.mul(&h0, &h0)?;
-                let h0_sq_h1 = client.mul(&h0_sq, &h1)?;
-                let h1_sq_h0 = client.mul(&h1_sq, &h0)?;
-                let upper_first = client.mul_scalar(&client.add(&h0_sq_h1, &h1_sq_h0)?, -1.0)?;
-                let upper = client.cat(&[&upper_first, &h_hi_int], 0)?;
-
-                // Lower: [interior h values..., -(hn2²*hn3 + hn3²*hn2)]
-                let hn2_sq = client.mul(&hn2, &hn2)?;
-                let hn2_sq_hn3 = client.mul(&hn2_sq, &hn3)?;
-                let hn3_sq_hn2 = client.mul(&hn3_sq, &hn2)?;
-                let lower_last = client.mul_scalar(&client.add(&hn2_sq_hn3, &hn3_sq_hn2)?, -1.0)?;
-                let lower = client.cat(&[&h_lo_int, &lower_last], 0)?;
-
-                // RHS: [h0²*h1*(s1-s0), interior..., hn2²*hn3*(sn2-sn3)]
-                let s0 = slopes.narrow(0, 0, 1)?.contiguous()?;
-                let s1 = slopes.narrow(0, 1, 1)?.contiguous()?;
-                let rhs_first = client.mul(&h0_sq_h1, &client.sub(&s1, &s0)?)?;
-                let sn3 = slopes.narrow(0, n - 3, 1)?.contiguous()?;
-                let sn2 = slopes.narrow(0, n - 2, 1)?.contiguous()?;
-                let rhs_last = client.mul(&hn2_sq_hn3, &client.sub(&sn2, &sn3)?)?;
-                let rhs = client.cat(&[&rhs_first, rhs_interior, &rhs_last], 0)?;
-
-                Ok((main, upper, lower, rhs))
+                return Ok((main, upper, lower, rhs));
             }
+            // The first two pieces are one cubic:
+            //   (c1 - c0) / h0 = (c2 - c1) / h1.
+            // Putting c2 from the row below into it leaves two unknowns:
+            //   (h0 - h1) c0 + (2 h0 + h1) c1 = 3 h0 (s1 - s0) / (h0 + h1).
+            // The last two pieces mirror them.
+            let end = |outer: usize, inner: usize, rhs_at: usize| {
+                let h0 = h.narrow(0, outer, 1)?.contiguous()?;
+                let h1 = h.narrow(0, inner, 1)?.contiguous()?;
+                let main = client.sub(&h0, &h1)?;
+                let sum = client.add(&h0, &h1)?;
+                let off = client.add(&h0, &sum)?;
+                let bend = rhs_interior.narrow(0, rhs_at, 1)?.contiguous()?;
+                let rhs = client.div(&client.mul(&h0, &bend)?, &sum)?;
+                InterpolateResult::Ok((main, off, rhs))
+            };
+            let (main_first, upper_first, rhs_first) = end(0, 1, 0)?;
+            let (main_last, lower_last, rhs_last) = end(n - 2, n - 3, n - 3)?;
+            let main = client.cat(&[&main_first, main_interior, &main_last], 0)?;
+            let upper = client.cat(&[&upper_first, &h_hi_int], 0)?;
+            let lower = client.cat(&[&h_lo_int, &lower_last], 0)?;
+            let rhs = client.cat(&[&rhs_first, rhs_interior, &rhs_last], 0)?;
+            Ok((main, upper, lower, rhs))
         }
     }
 }

@@ -4,12 +4,13 @@ pub mod fem_1d;
 pub mod fem_triangular;
 pub mod heat_2d;
 pub mod heat_3d;
-pub mod ode_extract;
+
 pub mod poisson;
 pub mod solve_sparse;
 pub mod spectral_1d;
 pub mod spectral_2d;
 pub mod stencil;
+mod time;
 pub mod wave;
 
 pub(crate) use fem_1d::fem_1d_impl;

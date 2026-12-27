@@ -14,6 +14,7 @@ pub mod max_flow;
 pub mod min_cost_flow;
 pub mod mst;
 pub mod pagerank;
+mod residual;
 pub mod strongly_connected_components;
 
 pub use astar::astar_impl;

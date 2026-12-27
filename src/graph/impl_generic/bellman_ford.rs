@@ -10,7 +10,7 @@ use numr::tensor::Tensor;
 
 use crate::graph::traits::types::{GraphData, ShortestPathResult};
 
-use super::helpers::{extract_csr_arrays, validate_node};
+use super::helpers::{extract_csr_arrays, negative_cycle, validate_node};
 
 /// Bellman-Ford single-source shortest paths.
 ///
@@ -71,23 +71,12 @@ where
         }
     }
 
-    // Check for negative cycles (optional: log warning, don't error)
+    // An edge that still shortens a path lies behind a negative cycle.
     for u in 0..n {
-        if distances[u].is_infinite() {
-            continue;
-        }
-
-        let start = row_ptrs[u] as usize;
-        let end = row_ptrs[u + 1] as usize;
-        for i in start..end {
-            let v = col_indices[i] as usize;
-            let weight = values[i];
-
-            if distances[u] + weight < distances[v] {
-                // Negative cycle detected, but we allow it (will result in negative distances)
-                // User can check for -infinity in output
-                distances[v] = distances[u] + weight;
-                predecessors[v] = u as i64;
+        for i in row_ptrs[u] as usize..row_ptrs[u + 1] as usize {
+            let (old, new) = (distances[col_indices[i] as usize], distances[u] + values[i]);
+            if new < old - 1e-12 * (old.abs() + values[i].abs()) {
+                return Err(negative_cycle("bellman_ford"));
             }
         }
     }

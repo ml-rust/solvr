@@ -3,6 +3,7 @@
 //! Some algorithms (hilbert, resample) are GPU-accelerable and delegate to impl_generic.
 //! Others (decimate, find_peaks, savgol) are CPU-only due to their sequential access patterns.
 
+use crate::common::host_vec;
 use crate::signal::impl_generic::{
     apply_butter_lowpass, apply_fir_lowpass, compute_prominences, compute_savgol_coeffs,
     filter_by_distance, hilbert_impl, resample_impl,
@@ -66,7 +67,7 @@ fn decimate_cpu(
     params: DecimateParams,
 ) -> Result<Tensor<CpuRuntime>> {
     // CPU-specific: extract data for processing
-    let x_data: Vec<f64> = x.to_vec();
+    let x_data: Vec<f64> = host_vec(x)?;
     let n = x_data.len();
     let device = x.device();
 
@@ -125,7 +126,7 @@ fn decimate_cpu(
 /// sequential filtering operations.
 fn find_peaks_cpu(x: &Tensor<CpuRuntime>, params: PeakParams) -> Result<PeakResult<CpuRuntime>> {
     // CPU-specific: extract data for processing
-    let x_data: Vec<f64> = x.to_vec();
+    let x_data: Vec<f64> = host_vec(x)?;
     let n = x_data.len();
     let device = x.device();
 
@@ -212,7 +213,7 @@ fn savgol_filter_cpu(
     deriv: usize,
 ) -> Result<Tensor<CpuRuntime>> {
     // CPU-specific: extract data for processing
-    let x_data: Vec<f64> = x.to_vec();
+    let x_data: Vec<f64> = host_vec(x)?;
     let n = x_data.len();
     let device = x.device();
 
@@ -223,7 +224,7 @@ fn savgol_filter_cpu(
         });
     }
 
-    if window_length < polyorder + 2 {
+    if window_length <= polyorder.saturating_add(1) {
         return Err(Error::InvalidArgument {
             arg: "window_length",
             reason: "window_length must be greater than polyorder + 1".to_string(),
@@ -234,6 +235,13 @@ fn savgol_filter_cpu(
         return Err(Error::InvalidArgument {
             arg: "deriv",
             reason: "deriv must be <= polyorder".to_string(),
+        });
+    }
+
+    if window_length > n {
+        return Err(Error::InvalidArgument {
+            arg: "window_length",
+            reason: format!("window_length ({window_length}) exceeds the {n} samples of x"),
         });
     }
 

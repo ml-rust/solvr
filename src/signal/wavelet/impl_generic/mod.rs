@@ -1,5 +1,6 @@
 //! Generic implementations of wavelet transform algorithms.
 use crate::DType;
+use crate::common::host_vec;
 
 use super::traits::{CwtResult, Dwt2dResult, DwtResult, ExtensionMode, WavedecResult};
 use super::types::Wavelet;
@@ -19,7 +20,7 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + TensorOps<R> + RuntimeClient<R>,
 {
-    let x_data: Vec<f64> = x.to_vec();
+    let x_data: Vec<f64> = host_vec(x)?;
     let n = x_data.len();
     let device = x.device();
 
@@ -67,8 +68,8 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + TensorOps<R> + RuntimeClient<R>,
 {
-    let approx: Vec<f64> = coeffs.approx.to_vec();
-    let detail: Vec<f64> = coeffs.detail.to_vec();
+    let approx: Vec<f64> = host_vec(&coeffs.approx)?;
+    let detail: Vec<f64> = host_vec(&coeffs.detail)?;
     let device = coeffs.approx.device();
 
     if wavelet.rec_lo.is_empty() {
@@ -182,7 +183,7 @@ where
 
     let rows = shape[0];
     let cols = shape[1];
-    let x_data: Vec<f64> = x.to_vec();
+    let x_data: Vec<f64> = host_vec(x)?;
     let device = x.device();
 
     if wavelet.dec_lo.is_empty() {
@@ -265,10 +266,10 @@ where
     let cols = shape[1];
     let device = coeffs.ll.device();
 
-    let ll: Vec<f64> = coeffs.ll.to_vec();
-    let lh: Vec<f64> = coeffs.lh.to_vec();
-    let hl: Vec<f64> = coeffs.hl.to_vec();
-    let hh: Vec<f64> = coeffs.hh.to_vec();
+    let ll: Vec<f64> = host_vec(&coeffs.ll)?;
+    let lh: Vec<f64> = host_vec(&coeffs.lh)?;
+    let hl: Vec<f64> = host_vec(&coeffs.hl)?;
+    let hh: Vec<f64> = host_vec(&coeffs.hh)?;
 
     let filter_len = wavelet.filter_length();
 
@@ -341,8 +342,8 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + TensorOps<R> + RuntimeClient<R>,
 {
-    let x_data: Vec<f64> = x.to_vec();
-    let scales_data: Vec<f64> = scales.to_vec();
+    let x_data: Vec<f64> = host_vec(x)?;
+    let scales_data: Vec<f64> = host_vec(scales)?;
     let n = x_data.len();
     let num_scales = scales_data.len();
     let device = x.device();

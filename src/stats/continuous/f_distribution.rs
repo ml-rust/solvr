@@ -118,7 +118,7 @@ impl Distribution for FDistribution {
         let half_d2 = self.d2 / 2.0;
         let half_sum = (self.d1 + self.d2) / 2.0;
 
-        (self.d1 / self.d2).ln()
+        (self.d2 / self.d1).ln()
             + special::lbeta(half_d1, half_d2)
             + (1.0 - half_d1) * special::digamma(half_d1)
             - (1.0 + half_d2) * special::digamma(half_d2)
@@ -151,7 +151,7 @@ impl Distribution for FDistribution {
         if self.d2 > 8.0 {
             let a = self.d1;
             let b = self.d2;
-            let num = 12.0 * a * (5.0 * b - 22.0) * (a + b - 2.0) + (b - 4.0) * (b - 2.0).powi(2);
+            let num = a * (5.0 * b - 22.0) * (a + b - 2.0) + (b - 4.0) * (b - 2.0).powi(2);
             let denom = a * (b - 6.0) * (b - 8.0) * (a + b - 2.0);
             12.0 * num / denom
         } else {

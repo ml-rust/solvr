@@ -20,6 +20,7 @@
 //! For GPU users who need IIR filtering, transfer data to CPU explicitly,
 //! call these functions, then transfer back if needed.
 
+use crate::common::{host_vec, len_1d};
 use crate::signal::filter::types::SosFilter;
 use crate::signal::traits::filter_apply::{
     FilterApplicationAlgorithms, LfilterResult, PadType, SosfiltResult,
@@ -97,7 +98,7 @@ fn lfilter_impl(
     let na = a.shape()[0];
     let nfilt = nb.max(na);
 
-    if nfilt == 0 {
+    if nb == 0 || na == 0 {
         return Err(Error::InvalidArgument {
             arg: "b/a",
             reason: "Filter coefficients cannot be empty".to_string(),
@@ -105,8 +106,8 @@ fn lfilter_impl(
     }
 
     // Get coefficient data (CPU memory only - no transfer)
-    let b_data: Vec<f64> = b.to_vec();
-    let a_data: Vec<f64> = a.to_vec();
+    let b_data: Vec<f64> = host_vec(b)?;
+    let a_data: Vec<f64> = host_vec(a)?;
 
     // Normalize by a[0]
     let a0 = a_data[0];
@@ -127,13 +128,13 @@ fn lfilter_impl(
     a_pad[..na].copy_from_slice(&a_norm);
 
     // Get input data (CPU memory only - no transfer)
-    let x_data: Vec<f64> = x.to_vec();
+    let x_data: Vec<f64> = host_vec(x)?;
     let n_samples = x_data.len();
 
     // Initialize state
     let state_len = nfilt - 1;
     let mut z = if let Some(zi_tensor) = zi {
-        let zi_data: Vec<f64> = zi_tensor.to_vec();
+        let zi_data: Vec<f64> = host_vec(zi_tensor)?;
         if zi_data.len() != state_len {
             return Err(Error::InvalidArgument {
                 arg: "zi",
@@ -186,11 +187,11 @@ fn filtfilt_impl(
     padlen: Option<usize>,
 ) -> Result<Tensor<CpuRuntime>> {
     let padtype = padtype.unwrap_or_default();
-    let nb = b.shape()[0];
-    let na = a.shape()[0];
+    let nb = len_1d(b, "b")?;
+    let na = len_1d(a, "a")?;
     let padlen = padlen.unwrap_or(3 * nb.max(na));
 
-    let x_data: Vec<f64> = x.to_vec();
+    let x_data: Vec<f64> = host_vec(x)?;
     let n = x_data.len();
 
     if n <= padlen {
@@ -245,7 +246,7 @@ fn filtfilt_impl(
     let forward = lfilter_impl(b, a, &x_padded, None)?;
 
     // Reverse
-    let y1: Vec<f64> = forward.y.to_vec();
+    let y1: Vec<f64> = host_vec(&forward.y)?;
     let y1_rev: Vec<f64> = y1.into_iter().rev().collect();
     let y1_rev_tensor = Tensor::from_slice(&y1_rev, &[y1_rev.len()], device)?;
 
@@ -253,7 +254,7 @@ fn filtfilt_impl(
     let backward = lfilter_impl(b, a, &y1_rev_tensor, None)?;
 
     // Reverse again
-    let y2: Vec<f64> = backward.y.to_vec();
+    let y2: Vec<f64> = host_vec(&backward.y)?;
     let y2_rev: Vec<f64> = y2.into_iter().rev().collect();
 
     // Remove padding
@@ -285,15 +286,15 @@ fn sosfilt_impl(
     }
 
     // Get SOS coefficients
-    let sos_data: Vec<f64> = sos.sections.to_vec();
+    let sos_data: Vec<f64> = host_vec(&sos.sections)?;
 
     // Get input data
-    let x_data: Vec<f64> = x.to_vec();
+    let x_data: Vec<f64> = host_vec(x)?;
     let n_samples = x_data.len();
 
     // Initialize state [n_sections, 2]
     let mut z: Vec<Vec<f64>> = if let Some(zi_tensor) = zi {
-        let zi_data: Vec<f64> = zi_tensor.to_vec();
+        let zi_data: Vec<f64> = host_vec(zi_tensor)?;
         if zi_data.len() != n_sections * 2 {
             return Err(Error::InvalidArgument {
                 arg: "zi",
@@ -361,7 +362,7 @@ fn sosfiltfilt_impl(
     let padtype = padtype.unwrap_or_default();
     let padlen = padlen.unwrap_or(3 * sos.order());
 
-    let x_data: Vec<f64> = x.to_vec();
+    let x_data: Vec<f64> = host_vec(x)?;
     let n = x_data.len();
 
     if n <= padlen {
@@ -416,7 +417,7 @@ fn sosfiltfilt_impl(
     let forward = sosfilt_impl(sos, &x_padded, None)?;
 
     // Reverse
-    let y1: Vec<f64> = forward.y.to_vec();
+    let y1: Vec<f64> = host_vec(&forward.y)?;
     let y1_rev: Vec<f64> = y1.into_iter().rev().collect();
     let y1_rev_tensor = Tensor::from_slice(&y1_rev, &[y1_rev.len()], device)?;
 
@@ -424,7 +425,7 @@ fn sosfiltfilt_impl(
     let backward = sosfilt_impl(sos, &y1_rev_tensor, None)?;
 
     // Reverse again
-    let y2: Vec<f64> = backward.y.to_vec();
+    let y2: Vec<f64> = host_vec(&backward.y)?;
     let y2_rev: Vec<f64> = y2.into_iter().rev().collect();
 
     // Remove padding

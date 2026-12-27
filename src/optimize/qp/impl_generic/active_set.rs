@@ -2,17 +2,33 @@
 //!
 //! Solves: min 0.5*x'*Q*x + c'*x s.t. linear constraints.
 
+use crate::common::host_f64;
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
-use numr::ops::{CompareOps, ConditionalOps, ScalarOps, TensorOps};
+use numr::ops::{CompareOps, ScalarOps, TensorOps};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
 use crate::optimize::error::{OptimizeError, OptimizeResult};
+use crate::optimize::linprog::LinProgOptions;
+use crate::optimize::linprog::impl_generic::{TensorLinearConstraints, simplex_impl};
 use crate::optimize::minimize::impl_generic::utils::{tensor_dot, tensor_norm};
 use crate::optimize::qp::traits::{QpOptions, QpResult};
 
+/// Steps of length zero before constraints leave the set in index order,
+/// which cannot cycle.
+const STALL_LIMIT: usize = 10;
+
 /// Active set QP solver.
+///
+/// Starts from a point that meets every constraint, found by the simplex
+/// method when the origin does not, and stays feasible from there. The
+/// constraint that stops a step joins the working set, and the one with the
+/// most negative multiplier leaves it.
+///
+/// # Errors
+///
+/// An error when no point meets the constraints, or on mismatched shapes.
 #[allow(clippy::too_many_arguments)]
 pub fn active_set_qp_impl<R, C>(
     client: &C,
@@ -26,337 +42,122 @@ pub fn active_set_qp_impl<R, C>(
 ) -> OptimizeResult<QpResult<R>>
 where
     R: Runtime<DType = DType>,
-    C: TensorOps<R>
-        + ScalarOps<R>
-        + LinearAlgebraAlgorithms<R>
-        + CompareOps<R>
-        + ConditionalOps<R>
-        + RuntimeClient<R>,
+    C: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + CompareOps<R> + RuntimeClient<R>,
 {
     let n = c_vec.shape()[0];
-    let m_eq = a_eq.map_or(0, |a| a.shape()[0]);
-    let m_ineq = a_ineq.map_or(0, |a| a.shape()[0]);
+    let device = client.device();
+    let eq = rows_of(a_eq, b_eq, n, "equality")?;
+    let ineq = rows_of(a_ineq, b_ineq, n, "inequality")?;
+    let m_eq = eq.map_or(0, |(a, _)| a.shape()[0]);
+    let m_ineq = ineq.map_or(0, |(a, _)| a.shape()[0]);
 
-    // Find initial feasible point (simple: start at origin or solve feasibility)
-    let mut x = client
-        .fill(&[n], 0.0, DType::F64)
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("active_set: initial x - {}", e),
-        })?;
+    let mut x = feasible_start(client, eq, ineq, n)?;
+    let limits = match ineq {
+        Some((_, b)) => host_f64(b)?,
+        None => vec![],
+    };
 
-    // If we have equality constraints, find a feasible point via least squares
-    if let (Some(ae), Some(be)) = (a_eq, b_eq) {
-        let be_col = be
-            .reshape(&[m_eq, 1])
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("active_set: reshape b_eq - {}", e),
-            })?;
-        x = LinearAlgebraAlgorithms::lstsq(client, ae, &be_col)
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("active_set: initial feasible - {}", e),
-            })?
-            .reshape(&[n])
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("active_set: reshape x - {}", e),
-            })?;
-    }
-
-    let mut active_set: Vec<bool> = vec![false; m_ineq];
+    // Rows of the inequality matrix that hold with equality.
+    let mut working: Vec<usize> = Vec::new();
+    let mut stalled = 0;
 
     for iter in 0..options.max_iter {
-        // Compute gradient: g = Q*x + c
-        let x_col = x
-            .reshape(&[n, 1])
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("active_set: reshape x - {}", e),
-            })?;
-        let qx = client
-            .matmul(q, &x_col)
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("active_set: Q*x - {}", e),
-            })?;
-        let qx_flat = qx
-            .reshape(&[n])
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("active_set: reshape Qx - {}", e),
-            })?;
-        let grad = client
-            .add(&qx_flat, c_vec)
-            .map_err(|e| OptimizeError::NumericalError {
-                message: format!("active_set: grad = Qx+c - {}", e),
-            })?;
+        let grad = client.add(&times(client, q, &x)?, c_vec)?;
+        let grad_norm = tensor_norm(client, &grad)?;
 
-        // Build working constraint set (equality + active inequality)
-        let active_rows: Vec<usize> = active_set
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| **a)
-            .map(|(i, _)| i)
-            .collect();
-
-        let m_working = m_eq + active_rows.len();
-
-        if m_working == 0 {
-            // No constraints active: check for unconstrained minimum
-            let grad_norm =
-                tensor_norm(client, &grad).map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: grad norm - {}", e),
-                })?;
-
-            if grad_norm < options.tol {
-                let fun = compute_qp_objective(client, q, c_vec, &x, n)?;
-                // Every inequality is inactive, so every multiplier is zero.
-                let dual_ineq = scatter_ineq_duals(client, None, &[], m_ineq)?;
-                return Ok(QpResult {
-                    x,
-                    fun,
-                    iterations: iter + 1,
-                    converged: true,
-                    dual_eq: None,
-                    dual_ineq,
-                });
+        // [Q  A'] [d]        [-grad]
+        // [A  0 ] [lambda] = [0    ]
+        let mut parts: Vec<Tensor<R>> = eq.iter().map(|(a, _)| (*a).clone()).collect();
+        if let Some((a, _)) = ineq {
+            for &row in &working {
+                parts.push(a.narrow(0, row, 1)?.contiguous()?);
             }
+        }
+        let (d, lambda, rest) = kkt_step(client, q, &parts, &grad, n)?;
 
-            // Solve Q*d = -grad
-            let neg_grad =
-                client
-                    .mul_scalar(&grad, -1.0)
-                    .map_err(|e| OptimizeError::NumericalError {
-                        message: format!("active_set: negate grad - {}", e),
-                    })?;
-            let neg_grad_col =
-                neg_grad
-                    .reshape(&[n, 1])
-                    .map_err(|e| OptimizeError::NumericalError {
-                        message: format!("active_set: reshape neg_grad - {}", e),
-                    })?;
-            let d = LinearAlgebraAlgorithms::solve(client, q, &neg_grad_col)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: solve Q*d=-g - {}", e),
-                })?
-                .reshape(&[n])
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: reshape d - {}", e),
-                })?;
+        // What a singular system leaves over is a downhill direction without
+        // curvature: the cost falls along it until a constraint stops it.
+        let flat = tensor_norm(client, &rest)? > 1e-9 * (1.0 + grad_norm);
+        let d = if flat { rest } else { d };
 
-            // Step length limited by inactive inequality constraints
-            let alpha = compute_max_step(client, &x, &d, a_ineq, b_ineq, &active_set)?;
-            let step = client
-                .mul_scalar(&d, alpha)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: scale d - {}", e),
-                })?;
-            x = client
-                .add(&x, &step)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: x + step - {}", e),
-                })?;
-
-            // Activate any newly binding constraints
-            if alpha < 1.0 {
-                activate_binding(client, &x, a_ineq, b_ineq, &mut active_set, options.tol)?;
-            }
-        } else {
-            // Solve equality-constrained QP subproblem
-            let (working_a, _working_b) =
-                build_working_set(client, a_eq, b_eq, a_ineq, b_ineq, &active_rows, n)?;
-
-            // Solve KKT system for the direction
-            let neg_grad =
-                client
-                    .mul_scalar(&grad, -1.0)
-                    .map_err(|e| OptimizeError::NumericalError {
-                        message: format!("active_set: negate grad - {}", e),
-                    })?;
-
-            // Build KKT: [Q A'] [d]      = [-grad]
-            //             [A 0 ] [lambda]   [0    ]
-            let size = n + m_working;
-            let a_t = working_a
-                .transpose(0, 1)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: transpose A - {}", e),
-                })?;
-
-            let zeros_mm = client
-                .fill(&[m_working, m_working], 0.0, DType::F64)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: zeros - {}", e),
-                })?;
-
-            let top = client
-                .cat(&[q, &a_t], 1)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: cat top - {}", e),
-                })?;
-            let bottom = client.cat(&[&working_a, &zeros_mm], 1).map_err(|e| {
-                OptimizeError::NumericalError {
-                    message: format!("active_set: cat bottom - {}", e),
-                }
-            })?;
-            let kkt =
-                client
-                    .cat(&[&top, &bottom], 0)
-                    .map_err(|e| OptimizeError::NumericalError {
-                        message: format!("active_set: cat kkt - {}", e),
-                    })?;
-
-            let zeros_m = client.fill(&[m_working], 0.0, DType::F64).map_err(|e| {
-                OptimizeError::NumericalError {
-                    message: format!("active_set: zeros rhs - {}", e),
-                }
-            })?;
-            let rhs = client.cat(&[&neg_grad, &zeros_m], 0).map_err(|e| {
-                OptimizeError::NumericalError {
-                    message: format!("active_set: cat rhs - {}", e),
-                }
-            })?;
-            let rhs_col = rhs
-                .reshape(&[size, 1])
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: reshape rhs - {}", e),
-                })?;
-
-            // Dependent working constraints make the KKT matrix singular.
-            // The system stays consistent, so the min-norm solution is exact.
-            let sol = LinearAlgebraAlgorithms::lstsq(client, &kkt, &rhs_col).map_err(|e| {
-                OptimizeError::NumericalError {
-                    message: format!("active_set: solve kkt - {}", e),
-                }
-            })?;
-            let sol_flat = sol
-                .reshape(&[size])
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: reshape sol - {}", e),
-                })?;
-
-            let d = sol_flat
-                .narrow(0, 0, n)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: extract d - {}", e),
-                })?
-                .contiguous()
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: contiguous d - {}", e),
-                })?;
-            let lambdas = sol_flat
-                .narrow(0, n, m_working)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: extract lambda - {}", e),
-                })?
-                .contiguous()
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: contiguous lambda - {}", e),
-                })?;
-
-            let d_norm = tensor_norm(client, &d).map_err(|e| OptimizeError::NumericalError {
-                message: format!("active_set: d norm - {}", e),
-            })?;
-
-            if d_norm < options.tol {
-                // At stationary point of subproblem. Check multipliers.
-                // With no inequality in the working set, nothing can leave it.
-                let ineq_mu = if m_working > m_eq {
-                    // Extract inequality multipliers (skip equality multipliers)
-                    let ineq_lambdas = lambdas
-                        .narrow(0, m_eq, m_working - m_eq)
-                        .map_err(|e| OptimizeError::NumericalError {
-                            message: format!("active_set: extract ineq lambdas - {}", e),
-                        })?
-                        .contiguous()
-                        .map_err(|e| OptimizeError::NumericalError {
-                            message: format!("active_set: contiguous ineq lambdas - {}", e),
-                        })?;
-
-                    // The KKT rows are Q d + A' lambda = -g, so the multiplier of
-                    // a'x >= b is mu = -lambda. Optimal when every mu is non-negative.
-                    Some(client.mul_scalar(&ineq_lambdas, -1.0).map_err(|e| {
-                        OptimizeError::NumericalError {
-                            message: format!("active_set: negate lambda - {}", e),
-                        }
-                    })?)
-                } else {
-                    None
-                };
-
-                let dropped_row = match &ineq_mu {
-                    Some(mu) => {
-                        let min_mu = client.min(mu, &[0], false).map_err(|e| {
-                            OptimizeError::NumericalError {
-                                message: format!("active_set: min lambda - {}", e),
-                            }
-                        })?;
-                        let min_val: f64 = min_mu.to_vec()[0];
-
-                        if min_val < -1e-10 {
-                            // Find index of most negative multiplier
-                            let idx_tensor = client.argmin(mu, 0, false).map_err(|e| {
-                                OptimizeError::NumericalError {
-                                    message: format!("active_set: argmin lambda - {}", e),
-                                }
-                            })?;
-                            let idx_vals: Vec<i64> = idx_tensor.to_vec();
-                            Some(active_rows[idx_vals[0] as usize])
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
-                };
-
-                if let Some(row_i) = dropped_row {
-                    active_set[row_i] = false;
-                } else {
-                    // All multipliers non-negative -> optimal
-                    let fun = compute_qp_objective(client, q, c_vec, &x, n)?;
-                    let dual_ineq =
-                        scatter_ineq_duals(client, ineq_mu.as_ref(), &active_rows, m_ineq)?;
-                    return Ok(QpResult {
-                        x,
-                        fun,
-                        iterations: iter + 1,
-                        converged: true,
-                        dual_eq: if m_eq > 0 {
-                            Some(
-                                lambdas
-                                    .narrow(0, 0, m_eq)
-                                    .map_err(|e| OptimizeError::NumericalError {
-                                        message: format!("active_set: extract dual_eq - {}", e),
-                                    })?
-                                    .contiguous()
-                                    .map_err(|e| OptimizeError::NumericalError {
-                                        message: format!("active_set: contiguous dual_eq - {}", e),
-                                    })?,
-                            )
-                        } else {
-                            None
-                        },
-                        dual_ineq,
-                    });
-                }
+        let size = 1.0 + tensor_norm(client, &x)?;
+        if !flat && tensor_norm(client, &d)? < options.tol * size {
+            // Best point of this working set. The multiplier of a'x >= b is
+            // -lambda, and a negative one means that the cost falls inwards.
+            let weights: Vec<f64> = lambda[m_eq..].iter().map(|l| -l).collect();
+            let leaves = |&k: &usize| weights[k] < -options.tol * (1.0 + grad_norm);
+            let leaving = if stalled > STALL_LIMIT {
+                (0..weights.len())
+                    .filter(leaves)
+                    .min_by_key(|&k| working[k])
             } else {
-                // Take step in direction d
-                let alpha = compute_max_step(client, &x, &d, a_ineq, b_ineq, &active_set)?;
-                let step =
-                    client
-                        .mul_scalar(&d, alpha)
-                        .map_err(|e| OptimizeError::NumericalError {
-                            message: format!("active_set: scale d - {}", e),
-                        })?;
-                x = client
-                    .add(&x, &step)
-                    .map_err(|e| OptimizeError::NumericalError {
-                        message: format!("active_set: x + step - {}", e),
-                    })?;
+                (0..weights.len())
+                    .filter(leaves)
+                    .min_by(|&i, &j| weights[i].total_cmp(&weights[j]))
+            };
+            if let Some(k) = leaving {
+                working.remove(k);
+                continue;
+            }
+            let fun = compute_qp_objective(client, q, c_vec, &x)?;
+            let dual_eq = if m_eq > 0 {
+                Some(Tensor::from_slice(&lambda[..m_eq], &[m_eq], device)?)
+            } else {
+                None
+            };
+            let dual_ineq = if m_ineq > 0 {
+                let mut all = vec![0.0; m_ineq];
+                for (&row, w) in working.iter().zip(&weights) {
+                    all[row] = w.max(0.0);
+                }
+                Some(Tensor::from_slice(&all, &[m_ineq], device)?)
+            } else {
+                None
+            };
+            return Ok(QpResult {
+                x,
+                fun,
+                iterations: iter + 1,
+                converged: true,
+                dual_eq,
+                dual_ineq,
+            });
+        }
 
-                if alpha < 1.0 {
-                    activate_binding(client, &x, a_ineq, b_ineq, &mut active_set, options.tol)?;
+        // Step until the first constraint outside the working set is reached.
+        let mut step = if flat { f64::INFINITY } else { 1.0 };
+        let mut blocking = None;
+        if let Some((a, _)) = ineq {
+            let slope = host_f64(&times(client, a, &d)?)?;
+            let value = host_f64(&times(client, a, &x)?)?;
+            let least = 1e-12 * tensor_norm(client, &d)?;
+            for i in 0..m_ineq {
+                if slope[i] < -least && !working.contains(&i) {
+                    let limit = ((limits[i] - value[i]) / slope[i]).max(0.0);
+                    if limit < step {
+                        step = limit;
+                        blocking = Some(i);
+                    }
                 }
             }
         }
+        if step.is_infinite() {
+            // The cost falls for ever.
+            return Ok(QpResult {
+                x,
+                fun: f64::NEG_INFINITY,
+                iterations: iter + 1,
+                converged: false,
+                dual_eq: None,
+                dual_ineq: None,
+            });
+        }
+        x = client.add(&x, &client.mul_scalar(&d, step)?)?;
+        working.extend(blocking);
+        stalled = if step > 0.0 { 0 } else { stalled + 1 };
     }
 
-    let fun = compute_qp_objective(client, q, c_vec, &x, n)?;
+    let fun = compute_qp_objective(client, q, c_vec, &x)?;
     Ok(QpResult {
         x,
         fun,
@@ -367,278 +168,181 @@ where
     })
 }
 
+type Rows<'a, R> = Option<(&'a Tensor<R>, &'a Tensor<R>)>;
+
+/// Pair a constraint matrix with its right-hand side, `None` without rows.
+fn rows_of<'a, R: Runtime<DType = DType>>(
+    a: Option<&'a Tensor<R>>,
+    b: Option<&'a Tensor<R>>,
+    n: usize,
+    kind: &str,
+) -> OptimizeResult<Rows<'a, R>> {
+    match (a, b) {
+        (None, None) => Ok(None),
+        (Some(a), Some(b)) => {
+            if a.shape().len() != 2 || a.shape()[1] != n || a.shape()[0] != b.numel() {
+                return Err(OptimizeError::InvalidInput {
+                    context: format!(
+                        "active_set: {kind} constraints of shape {:?} and {:?} for {n} variables",
+                        a.shape(),
+                        b.shape()
+                    ),
+                });
+            }
+            Ok((a.shape()[0] > 0).then_some((a, b)))
+        }
+        _ => Err(OptimizeError::InvalidInput {
+            context: format!("active_set: {kind} constraints need a matrix and a right-hand side"),
+        }),
+    }
+}
+
+/// `a * x` for a matrix and a vector.
+fn times<R, C>(client: &C, a: &Tensor<R>, x: &Tensor<R>) -> OptimizeResult<Tensor<R>>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + RuntimeClient<R>,
+{
+    let product = client.matmul(a, &x.reshape(&[x.numel(), 1])?)?;
+    Ok(product.reshape(&[a.shape()[0]])?)
+}
+
+/// The origin or the smallest solution of the equalities when it is feasible,
+/// otherwise a vertex from the simplex method.
+fn feasible_start<R, C>(
+    client: &C,
+    eq: Rows<'_, R>,
+    ineq: Rows<'_, R>,
+    n: usize,
+) -> OptimizeResult<Tensor<R>>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + CompareOps<R> + RuntimeClient<R>,
+{
+    let x = match eq {
+        Some((a, b)) => {
+            let b = b.reshape(&[b.numel(), 1])?;
+            LinearAlgebraAlgorithms::lstsq(client, a, &b)?.reshape(&[n])?
+        }
+        None => client.fill(&[n], 0.0, DType::F64)?,
+    };
+    // How far below zero each `a.x - b` may be through rounding.
+    let slacks = |(a, b): (&Tensor<R>, &Tensor<R>)| -> OptimizeResult<Vec<f64>> {
+        let value = host_f64(&times(client, a, &x)?)?;
+        let b = host_f64(b)?;
+        Ok(value
+            .iter()
+            .zip(&b)
+            .map(|(v, b)| (v - b) / (1.0 + b.abs()))
+            .collect())
+    };
+    let meets_eq = match eq {
+        Some(rows) => slacks(rows)?.iter().all(|s| s.abs() < 1e-9),
+        None => true,
+    };
+    let meets_ineq = match ineq {
+        Some(rows) => slacks(rows)?.iter().all(|&s| s > -1e-12),
+        None => true,
+    };
+    if meets_eq && meets_ineq {
+        return Ok(x);
+    }
+
+    let negated = |t: &Tensor<R>| client.mul_scalar(t, -1.0);
+    let constraints = TensorLinearConstraints {
+        a_ub: ineq.map(|(a, _)| negated(a)).transpose()?,
+        b_ub: ineq.map(|(_, b)| negated(b)).transpose()?,
+        a_eq: eq.map(|(a, _)| a.clone()),
+        b_eq: eq.map(|(_, b)| b.clone()),
+        lower_bounds: Some(client.fill(&[n], f64::NEG_INFINITY, DType::F64)?),
+        upper_bounds: None,
+    };
+    let zero = client.fill(&[n], 0.0, DType::F64)?;
+    let start = simplex_impl(client, &zero, &constraints, &LinProgOptions::default())?;
+    if !start.success {
+        return Err(OptimizeError::NumericalError {
+            message: format!(
+                "active_set: no point meets the constraints - {}",
+                start.message
+            ),
+        });
+    }
+    Ok(start.x)
+}
+
+/// Solve the KKT system with the rows `a`: the step, the multipliers, and what
+/// is left of the first `n` equations.
+fn kkt_step<R, C>(
+    client: &C,
+    q: &Tensor<R>,
+    a: &[Tensor<R>],
+    grad: &Tensor<R>,
+    n: usize,
+) -> OptimizeResult<(Tensor<R>, Vec<f64>, Tensor<R>)>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + ScalarOps<R> + LinearAlgebraAlgorithms<R> + RuntimeClient<R>,
+{
+    let m: usize = a.iter().map(|a| a.shape()[0]).sum();
+    let neg_grad = client.mul_scalar(grad, -1.0)?;
+    let (kkt, rhs) = if m == 0 {
+        (q.contiguous()?, neg_grad)
+    } else {
+        let refs: Vec<&Tensor<R>> = a.iter().collect();
+        let a = client.cat(&refs, 0)?;
+        let zeros = client.fill(&[m, m], 0.0, DType::F64)?;
+        let top = client.cat(&[q, &a.transpose(0, 1)?.contiguous()?], 1)?;
+        let bottom = client.cat(&[&a, &zeros], 1)?;
+        let zeros = client.fill(&[m], 0.0, DType::F64)?;
+        (
+            client.cat(&[&top, &bottom], 0)?,
+            client.cat(&[&neg_grad, &zeros], 0)?,
+        )
+    };
+    let rhs = rhs.reshape(&[n + m, 1])?;
+    let left_over = |s: &Tensor<R>| -> OptimizeResult<(Tensor<R>, f64)> {
+        let rest = client.sub(&rhs, &client.matmul(&kkt, s)?)?;
+        let rest = rest.reshape(&[n + m])?;
+        let size = tensor_norm(client, &rest)?;
+        Ok((rest, size))
+    };
+    let scale = 1.0 + tensor_norm(client, &rhs.reshape(&[n + m])?)?;
+
+    // Dependent constraints or a semidefinite Q make the system singular, and
+    // least squares still gives its solution or the direction without one.
+    let direct = LinearAlgebraAlgorithms::solve(client, &kkt, &rhs)
+        .ok()
+        .and_then(|s| left_over(&s).ok().map(|(rest, size)| (s, rest, size)))
+        .filter(|(_, _, size)| *size < 1e-11 * scale);
+    let (solution, rest) = match direct {
+        Some((s, rest, _)) => (s, rest),
+        None => {
+            let s = LinearAlgebraAlgorithms::lstsq(client, &kkt, &rhs)?;
+            let (rest, _) = left_over(&s)?;
+            (s, rest)
+        }
+    };
+    let solution = solution.reshape(&[n + m])?;
+    let lambda = host_f64(&solution)?.split_off(n);
+    Ok((
+        solution.narrow(0, 0, n)?.contiguous()?,
+        lambda,
+        rest.narrow(0, 0, n)?.contiguous()?,
+    ))
+}
+
 fn compute_qp_objective<R, C>(
     client: &C,
     q: &Tensor<R>,
     c: &Tensor<R>,
     x: &Tensor<R>,
-    n: usize,
 ) -> OptimizeResult<f64>
 where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let x_col = x
-        .reshape(&[n, 1])
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("qp_obj: reshape x - {}", e),
-        })?;
-    let qx = client
-        .matmul(q, &x_col)
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("qp_obj: Q*x - {}", e),
-        })?
-        .reshape(&[n])
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("qp_obj: reshape Qx - {}", e),
-        })?;
-    let xtqx = tensor_dot(client, x, &qx).map_err(|e| OptimizeError::NumericalError {
-        message: format!("qp_obj: x'Qx - {}", e),
-    })?;
-    let ctx = tensor_dot(client, c, x).map_err(|e| OptimizeError::NumericalError {
-        message: format!("qp_obj: c'x - {}", e),
-    })?;
-    Ok(0.5 * xtqx + ctx)
-}
-
-/// Inequality multipliers `[m_ineq]` from the multipliers of the active rows.
-///
-/// `mu[j]` belongs to row `active_rows[j]`. Every inactive row gets zero.
-/// Returns `None` when the problem has no inequality constraints.
-fn scatter_ineq_duals<R, C>(
-    client: &C,
-    mu: Option<&Tensor<R>>,
-    active_rows: &[usize],
-    m_ineq: usize,
-) -> OptimizeResult<Option<Tensor<R>>>
-where
-    R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
-{
-    if m_ineq == 0 {
-        return Ok(None);
-    }
-    let Some(mu) = mu else {
-        let zeros =
-            client
-                .fill(&[m_ineq], 0.0, DType::F64)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("active_set: zero dual_ineq - {}", e),
-                })?;
-        return Ok(Some(zeros));
-    };
-
-    // Selection matrix P [m_ineq, k] with P[active_rows[j], j] = 1, so P * mu
-    // places each active multiplier at its row. The row indices live on the host.
-    let k = active_rows.len();
-    let mut selection = vec![0.0f64; m_ineq * k];
-    for (j, &row) in active_rows.iter().enumerate() {
-        selection[row * k + j] = 1.0;
-    }
-    let p = Tensor::<R>::from_slice(&selection, &[m_ineq, k], client.device()).map_err(|e| {
-        OptimizeError::NumericalError {
-            message: format!("active_set: dual_ineq selection - {}", e),
-        }
-    })?;
-    let mu_col = mu
-        .reshape(&[k, 1])
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("active_set: reshape mu - {}", e),
-        })?;
-    let full = client
-        .matmul(&p, &mu_col)
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("active_set: scatter dual_ineq - {}", e),
-        })?
-        .reshape(&[m_ineq])
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("active_set: reshape dual_ineq - {}", e),
-        })?;
-    Ok(Some(full))
-}
-
-fn compute_max_step<R, C>(
-    client: &C,
-    x: &Tensor<R>,
-    d: &Tensor<R>,
-    a_ineq: Option<&Tensor<R>>,
-    b_ineq: Option<&Tensor<R>>,
-    active_set: &[bool],
-) -> OptimizeResult<f64>
-where
-    R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
-{
-    let Some(a) = a_ineq else { return Ok(1.0) };
-    let b = b_ineq.ok_or(OptimizeError::InvalidInput {
-        context: "max_step: b_ineq must be provided when a_ineq is present".to_string(),
-    })?;
-
-    let n = d.shape()[0];
-    let m = a.shape()[0];
-
-    let d_col = d
-        .reshape(&[n, 1])
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("max_step: reshape d - {}", e),
-        })?;
-    let ad = client
-        .matmul(a, &d_col)
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("max_step: A*d - {}", e),
-        })?
-        .reshape(&[m])
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("max_step: reshape Ad - {}", e),
-        })?;
-
-    let x_col = x
-        .reshape(&[n, 1])
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("max_step: reshape x - {}", e),
-        })?;
-    let ax = client
-        .matmul(a, &x_col)
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("max_step: A*x - {}", e),
-        })?
-        .reshape(&[m])
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("max_step: reshape Ax - {}", e),
-        })?;
-
-    let ad_vals: Vec<f64> = ad.to_vec();
-    let ax_vals: Vec<f64> = ax.to_vec();
-    let b_vals: Vec<f64> = b.to_vec();
-
-    let mut alpha = 1.0;
-    for i in 0..m {
-        if active_set[i] {
-            continue;
-        }
-        // Constraint: a_i'*x >= b_i => a_i'*(x+alpha*d) >= b_i
-        // alpha <= (b_i - a_i'*x) / a_i'*d when a_i'*d < 0
-        if ad_vals[i] < -1e-15 {
-            let limit = (b_vals[i] - ax_vals[i]) / ad_vals[i];
-            if limit >= 0.0 && limit < alpha {
-                alpha = limit;
-            }
-        }
-    }
-    Ok(alpha)
-}
-
-fn activate_binding<R, C>(
-    client: &C,
-    x: &Tensor<R>,
-    a_ineq: Option<&Tensor<R>>,
-    b_ineq: Option<&Tensor<R>>,
-    active_set: &mut [bool],
-    tol: f64,
-) -> OptimizeResult<()>
-where
-    R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
-{
-    let Some(a) = a_ineq else { return Ok(()) };
-    let b = b_ineq.ok_or(OptimizeError::InvalidInput {
-        context: "activate_binding: b_ineq must be provided when a_ineq is present".to_string(),
-    })?;
-
-    let n = x.shape()[0];
-    let m = a.shape()[0];
-
-    let x_col = x
-        .reshape(&[n, 1])
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("activate: reshape x - {}", e),
-        })?;
-    let ax = client
-        .matmul(a, &x_col)
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("activate: A*x - {}", e),
-        })?
-        .reshape(&[m])
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("activate: reshape Ax - {}", e),
-        })?;
-
-    let residual = client
-        .sub(&ax, b)
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("activate: Ax - b - {}", e),
-        })?;
-    let vals: Vec<f64> = residual.to_vec();
-
-    for (i, &v) in vals.iter().enumerate() {
-        if !active_set[i] && v.abs() < tol {
-            active_set[i] = true;
-        }
-    }
-    Ok(())
-}
-
-fn build_working_set<R, C>(
-    client: &C,
-    a_eq: Option<&Tensor<R>>,
-    b_eq: Option<&Tensor<R>>,
-    a_ineq: Option<&Tensor<R>>,
-    b_ineq: Option<&Tensor<R>>,
-    active_rows: &[usize],
-    _n: usize,
-) -> OptimizeResult<(Tensor<R>, Tensor<R>)>
-where
-    R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
-{
-    let mut a_parts: Vec<Tensor<R>> = Vec::new();
-    let mut b_parts: Vec<Tensor<R>> = Vec::new();
-
-    if let (Some(ae), Some(be)) = (a_eq, b_eq) {
-        a_parts.push(ae.clone());
-        b_parts.push(be.clone());
-    }
-
-    if let (Some(ai), Some(bi)) = (a_ineq, b_ineq) {
-        for &row in active_rows {
-            let a_row = ai
-                .narrow(0, row, 1)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("working_set: narrow A {} - {}", row, e),
-                })?
-                .contiguous()
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("working_set: contiguous A {} - {}", row, e),
-                })?;
-            let b_val = bi
-                .narrow(0, row, 1)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("working_set: narrow b {} - {}", row, e),
-                })?
-                .contiguous()
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("working_set: contiguous b {} - {}", row, e),
-                })?;
-            a_parts.push(a_row);
-            b_parts.push(b_val);
-        }
-    }
-
-    let a_refs: Vec<&Tensor<R>> = a_parts.iter().collect();
-    let b_refs: Vec<&Tensor<R>> = b_parts.iter().collect();
-
-    let combined_a = client
-        .cat(&a_refs, 0)
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("working_set: cat A - {}", e),
-        })?;
-    let combined_b = client
-        .cat(&b_refs, 0)
-        .map_err(|e| OptimizeError::NumericalError {
-            message: format!("working_set: cat b - {}", e),
-        })?;
-
-    Ok((combined_a, combined_b))
+    let qx = times(client, q, x)?;
+    Ok(0.5 * tensor_dot(client, x, &qx)? + tensor_dot(client, c, x)?)
 }
 
 #[cfg(test)]

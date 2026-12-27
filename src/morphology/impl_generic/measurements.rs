@@ -1,175 +1,81 @@
 //! Generic connected component labeling and measurement implementations.
 
+use crate::common::grid::{earlier_neighbors, neighbor, unravel};
+use crate::common::{host_f64, tensor_of};
 use crate::morphology::traits::binary::StructuringElement;
 use crate::morphology::traits::measurements::RegionProperties;
 use numr::error::{Error, Result};
 use numr::ops::ScatterReduceOp;
-use numr::ops::{
-    BinaryOps, CompareOps, ConditionalOps, IndexingOps, ReduceOps, ScalarOps, ShapeOps,
-    TypeConversionOps, UnaryOps, UtilityOps,
-};
+use numr::ops::{CompareOps, ConditionalOps, IndexingOps, ScalarOps, ShapeOps, TypeConversionOps};
 use numr::prelude::DType;
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
-/// Pad a single axis of a tensor with a constant value.
-fn pad_single_axis<R, C>(
-    client: &C,
-    tensor: &Tensor<R>,
-    axis: usize,
-    before: usize,
-    after: usize,
-    value: f64,
-) -> Result<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: ShapeOps<R> + RuntimeClient<R>,
-{
-    let ndim = tensor.ndim();
-    let mut padding = vec![0usize; ndim * 2];
-    let pad_idx = (ndim - 1 - axis) * 2;
-    padding[pad_idx] = before;
-    padding[pad_idx + 1] = after;
-    client.pad(tensor, &padding, value)
-}
-
-/// Connected component labeling via iterative min-propagation.
+/// Connected component labeling, numbered from 1 in scan order.
 ///
-/// Assigns sequential IDs to foreground pixels, then iteratively propagates
-/// minimum labels through neighbors using pad+narrow+minimum (fully on-device).
-/// Final remapping to consecutive labels uses CPU (API boundary).
+/// Each element joins the regions of its neighbours that come before it in one
+/// pass over a host copy: a union-find has no tensor-op form.
 pub fn label_impl<R, C>(
-    client: &C,
+    _client: &C,
     input: &Tensor<R>,
     structure: StructuringElement,
 ) -> Result<(Tensor<R>, usize)>
 where
     R: Runtime<DType = DType>,
-    C: ScalarOps<R>
-        + BinaryOps<R>
-        + UnaryOps<R>
-        + CompareOps<R>
-        + ConditionalOps<R>
-        + ShapeOps<R>
-        + ReduceOps<R>
-        + UtilityOps<R>
-        + RuntimeClient<R>,
+    C: RuntimeClient<R>,
 {
-    let ndim = input.ndim();
-    if ndim == 0 {
+    let shape = input.shape();
+    if shape.is_empty() {
         return Err(Error::InvalidArgument {
             arg: "input",
             reason: "label requires at least 1D input".to_string(),
         });
     }
+    let data = host_f64(input)?;
+    let neighbors = earlier_neighbors(shape.len(), matches!(structure, StructuringElement::Full));
 
-    let shape = input.shape().to_vec();
-    let total: usize = shape.iter().product();
-    let device = input.device();
-    let dtype = input.dtype();
-
-    // Build foreground mask on-device
-    let zero_tensor = Tensor::from_slice(&vec![0.0; total], &shape, device)?;
-    let fg_mask = client.ne(input, &zero_tensor)?;
-
-    // Assign sequential 1-based IDs to all pixels: 1, 2, 3, ...
-    let ids = client.arange(1.0, (total + 1) as f64, 1.0, DType::F64)?;
-    let ids = ids.reshape(&shape)?;
-
-    let inf_val = (total + 1) as f64;
-    let inf_tensor = Tensor::from_slice(&vec![inf_val; total], &shape, device)?;
-
-    // Initialize: foreground gets sequential IDs, background gets INF
-    let mut labels = client.where_cond(&fg_mask, &ids, &inf_tensor)?;
-
-    let full_connectivity = matches!(structure, StructuringElement::Full);
-
-    // Iterative min-propagation: update in-place per axis for faster convergence.
-    let max_iter = total;
-    for _ in 0..max_iter {
-        let prev = labels.clone();
-
-        for (axis, &axis_len) in shape.iter().enumerate() {
-            if axis_len <= 1 {
-                continue;
-            }
-
-            let padded = pad_single_axis(client, &labels, axis, 1, 1, inf_val)?;
-            let left = padded.narrow(axis as isize, 0, axis_len)?;
-            let right = padded.narrow(axis as isize, 2, axis_len)?;
-
-            labels = client.minimum(&labels, &left)?;
-            labels = client.minimum(&labels, &right)?;
+    let mut parent: Vec<usize> = (0..data.len()).collect();
+    let mut position = vec![0usize; shape.len()];
+    for flat in 0..data.len() {
+        unravel(flat, shape, &mut position);
+        if data[flat] == 0.0 {
+            continue;
         }
-
-        // Diagonal neighbors for full connectivity (2D+)
-        if full_connectivity && ndim >= 2 {
-            for a1 in 0..ndim {
-                for a2 in (a1 + 1)..ndim {
-                    if shape[a1] <= 1 || shape[a2] <= 1 {
-                        continue;
-                    }
-
-                    let padded = pad_single_axis(client, &labels, a1, 1, 1, inf_val)?;
-                    let padded = pad_single_axis(client, &padded, a2, 1, 1, inf_val)?;
-
-                    let len1 = shape[a1];
-                    let len2 = shape[a2];
-
-                    for (s1, s2) in [(0, 0), (0, 2), (2, 0), (2, 2)] {
-                        let view = padded.narrow(a1 as isize, s1, len1)?;
-                        let view = view.narrow(a2 as isize, s2, len2)?;
-                        labels = client.minimum(&labels, &view)?;
-                    }
-                }
-            }
-        }
-
-        // Re-apply foreground mask
-        labels = client.where_cond(&fg_mask, &labels, &inf_tensor)?;
-
-        // Convergence check — single scalar transfer (acceptable)
-        let diff = client.sub(&labels, &prev)?;
-        let diff_abs = client.abs(&diff)?;
-        let diff_sum = client.sum(&diff_abs, &[], false)?;
-        let val: Vec<f64> = diff_sum.to_vec();
-        if val[0] < 0.5 {
-            break;
-        }
-    }
-
-    // Remap unique labels to consecutive 1..N (API boundary — requires sorting/dedup)
-    let label_data: Vec<f64> = labels.to_vec();
-    let mut unique_labels: Vec<f64> = label_data
-        .iter()
-        .filter(|&&v| v < inf_val)
-        .copied()
-        .collect();
-    // NaN labels are treated as greater (pushed to end)
-    unique_labels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Greater));
-    unique_labels.dedup();
-
-    let num_labels = unique_labels.len();
-
-    let mut result = vec![0.0f64; total];
-    if !unique_labels.is_empty() {
-        use std::collections::HashMap;
-        let remap: HashMap<u64, f64> = unique_labels
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (v.to_bits(), (i + 1) as f64))
-            .collect();
-
-        for (i, &v) in label_data.iter().enumerate() {
-            if let Some(&new_label) = remap.get(&v.to_bits()) {
-                result[i] = new_label;
+        for offsets in &neighbors {
+            let other = neighbor(&position, offsets, 1, shape);
+            if let Some(other) = other.filter(|&o| data[o] != 0.0) {
+                let (a, b) = (root(&mut parent, flat), root(&mut parent, other));
+                // The root is the first element of the region in scan order.
+                parent[a.max(b)] = a.min(b);
             }
         }
     }
 
-    let tensor = Tensor::from_slice(&result, &shape, device)?;
-    let tensor = client.cast(&tensor, dtype)?;
-    Ok((tensor, num_labels))
+    let mut labels = vec![0.0f64; data.len()];
+    let mut count = 0;
+    for flat in 0..data.len() {
+        if data[flat] == 0.0 {
+            continue;
+        }
+        let first = root(&mut parent, flat);
+        if first == flat {
+            count += 1;
+            labels[flat] = count as f64;
+        } else {
+            labels[flat] = labels[first];
+        }
+    }
+    let labels = tensor_of(&labels, shape, input.dtype(), input.device())?;
+    Ok((labels, count))
+}
+
+/// The root of `i`, halving the path to it.
+fn root(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
 }
 
 /// Find bounding boxes of labeled regions.
@@ -186,8 +92,14 @@ where
 {
     let ndim = labels.ndim();
     let shape = labels.shape().to_vec();
-    let data: Vec<f64> = labels.to_vec();
+    let data = host_f64(labels)?;
 
+    if num_labels > data.len() {
+        return Err(Error::InvalidArgument {
+            arg: "num_labels",
+            reason: format!("{} elements cannot hold {num_labels} labels", data.len()),
+        });
+    }
     let mut props: Vec<RegionProperties> = (1..=num_labels)
         .map(|label| RegionProperties {
             label,
@@ -222,7 +134,66 @@ where
     Ok(props)
 }
 
-/// Sum of input values per labeled region using scatter_reduce (on-device).
+/// The input and the bin of every element, both flat. Bin 0 collects the
+/// background and any label outside `1..=num_labels`.
+fn bins<R, C>(
+    client: &C,
+    input: &Tensor<R>,
+    labels: &Tensor<R>,
+    num_labels: usize,
+) -> Result<(Tensor<R>, Tensor<R>)>
+where
+    R: Runtime<DType = DType>,
+    C: TypeConversionOps<R> + RuntimeClient<R>,
+{
+    if labels.shape() != input.shape() {
+        return Err(Error::ShapeMismatch {
+            expected: input.shape().to_vec(),
+            got: labels.shape().to_vec(),
+        });
+    }
+    if num_labels == 0 || num_labels > input.numel() {
+        return Err(Error::InvalidArgument {
+            arg: "num_labels",
+            reason: format!("expected 1 to {} labels, got {num_labels}", input.numel()),
+        });
+    }
+    let bins: Vec<i64> = host_f64(labels)?
+        .into_iter()
+        .map(|l| {
+            let label = l as i64;
+            if (1..=num_labels as i64).contains(&label) {
+                label
+            } else {
+                0
+            }
+        })
+        .collect();
+    let bins = Tensor::from_slice(&bins, &[bins.len()], input.device())?;
+    let flat = client
+        .cast(input, DType::F64)?
+        .contiguous()?
+        .reshape(&[input.numel()])?;
+    Ok((flat, bins))
+}
+
+/// The sum of `values` in each of the bins `1..=num_labels`.
+fn sum_bins<R, C>(
+    client: &C,
+    values: &Tensor<R>,
+    bins: &Tensor<R>,
+    num_labels: usize,
+) -> Result<Tensor<R>>
+where
+    R: Runtime<DType = DType>,
+    C: IndexingOps<R> + RuntimeClient<R>,
+{
+    let dst = Tensor::zeros(&[num_labels + 1], DType::F64, values.device())?;
+    let sums = client.scatter_reduce(&dst, 0, bins, values, ScatterReduceOp::Sum, true)?;
+    sums.narrow(0, 1, num_labels)?.contiguous()
+}
+
+/// Sum of input values per labeled region using scatter_reduce.
 pub fn sum_labels_impl<R, C>(
     client: &C,
     input: &Tensor<R>,
@@ -231,30 +202,15 @@ pub fn sum_labels_impl<R, C>(
 ) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    C: ScalarOps<R> + IndexingOps<R> + TypeConversionOps<R> + UtilityOps<R> + RuntimeClient<R>,
+    C: IndexingOps<R> + TypeConversionOps<R> + RuntimeClient<R>,
 {
-    let device = input.device();
-    let dtype = input.dtype();
-    let total: usize = input.shape().iter().product();
-
-    // Flatten input and labels to 1D
-    let flat_input = input.reshape(&[total])?;
-    let flat_labels = labels.reshape(&[total])?;
-
-    // Convert 1-based labels to 0-based I64 indices for scatter_reduce
-    let indices = client.add_scalar(&flat_labels, -1.0)?;
-    let indices = client.cast(&indices, DType::I64)?;
-
-    // Destination: zeros of shape [num_labels]
-    let dst = Tensor::from_slice(&vec![0.0; num_labels], &[num_labels], device)?;
-
-    let result =
-        client.scatter_reduce(&dst, 0, &indices, &flat_input, ScatterReduceOp::Sum, true)?;
-
-    client.cast(&result, dtype)
+    let (values, bins) = bins(client, input, labels, num_labels)?;
+    let sums = sum_bins(client, &values, &bins, num_labels)?;
+    client.cast(&sums, input.dtype())
 }
 
-/// Mean of input values per labeled region using scatter_reduce (on-device).
+/// Mean of input values per labeled region using scatter_reduce. The mean of a
+/// label that marks nothing is 0.
 pub fn mean_labels_impl<R, C>(
     client: &C,
     input: &Tensor<R>,
@@ -263,29 +219,19 @@ pub fn mean_labels_impl<R, C>(
 ) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    C: ScalarOps<R> + IndexingOps<R> + TypeConversionOps<R> + UtilityOps<R> + RuntimeClient<R>,
+    C: ScalarOps<R> + IndexingOps<R> + TypeConversionOps<R> + RuntimeClient<R>,
 {
-    let device = input.device();
-    let dtype = input.dtype();
-    let total: usize = input.shape().iter().product();
-
-    let flat_input = input.reshape(&[total])?;
-    let flat_labels = labels.reshape(&[total])?;
-    let indices = client.add_scalar(&flat_labels, -1.0)?;
-    let indices = client.cast(&indices, DType::I64)?;
-
-    let dst = Tensor::from_slice(&vec![0.0; num_labels], &[num_labels], device)?;
-
-    let result =
-        client.scatter_reduce(&dst, 0, &indices, &flat_input, ScatterReduceOp::Mean, true)?;
-
-    client.cast(&result, dtype)
+    let (values, bins) = bins(client, input, labels, num_labels)?;
+    let ones = Tensor::ones(&[values.numel()], DType::F64, input.device())?;
+    let sums = sum_bins(client, &values, &bins, num_labels)?;
+    let counts = sum_bins(client, &ones, &bins, num_labels)?;
+    let at_least_1 = Tensor::ones(&[num_labels], DType::F64, input.device())?;
+    let means = client.div(&sums, &client.maximum(&counts, &at_least_1)?)?;
+    client.cast(&means, input.dtype())
 }
 
-/// Center of mass per labeled region using scatter_reduce (on-device).
-///
-/// For each dimension, computes weighted coordinate sum per label, then divides
-/// by total weight per label.
+/// Center of mass per labeled region, `[num_labels, ndim]`. A region of no mass
+/// has its center at 0.
 pub fn center_of_mass_impl<R, C>(
     client: &C,
     input: &Tensor<R>,
@@ -295,89 +241,31 @@ pub fn center_of_mass_impl<R, C>(
 where
     R: Runtime<DType = DType>,
     C: ScalarOps<R>
-        + BinaryOps<R>
-        + UnaryOps<R>
         + IndexingOps<R>
         + TypeConversionOps<R>
         + ConditionalOps<R>
         + CompareOps<R>
         + ShapeOps<R>
-        + UtilityOps<R>
         + RuntimeClient<R>,
 {
-    let ndim = input.ndim();
-    let shape = input.shape().to_vec();
     let device = input.device();
-    let dtype = input.dtype();
-    let total: usize = shape.iter().product();
+    let shape = input.shape().to_vec();
+    let (values, bins) = bins(client, input, labels, num_labels)?;
+    let mass = sum_bins(client, &values, &bins, num_labels)?;
+    let zeros = Tensor::zeros(&[num_labels], DType::F64, device)?;
+    let empty = client.eq(&mass, &zeros)?;
 
-    let flat_input = input.reshape(&[total])?;
-    let flat_labels = labels.reshape(&[total])?;
-    let indices = client.add_scalar(&flat_labels, -1.0)?;
-    let indices = client.cast(&indices, DType::I64)?;
-
-    // Compute total weight per label
-    let dst_zeros = Tensor::from_slice(&vec![0.0; num_labels], &[num_labels], device)?;
-    let total_weights = client.scatter_reduce(
-        &dst_zeros,
-        0,
-        &indices,
-        &flat_input,
-        ScatterReduceOp::Sum,
-        true,
-    )?;
-
-    // Build coordinate tensor for each dimension on-device
-    // For a shape [H, W], flat_idx i has coord[d] = (i / stride_d) % shape[d]
-    let mut results = Vec::with_capacity(ndim);
-
-    for d in 0..ndim {
-        // Compute coordinate values for dimension d across all flat indices
+    let mut centers = Vec::with_capacity(shape.len());
+    for (d, &size) in shape.iter().enumerate() {
         let stride: usize = shape[d + 1..].iter().product();
-        // coords[i] = (i / stride) % shape[d]
-        let flat_indices = client.arange(0.0, total as f64, 1.0, DType::F64)?;
-        let divided = client.mul_scalar(&flat_indices, 1.0 / stride as f64)?;
-        // Floor division: floor(i / stride)
-        let floored = client.floor(&divided)?;
-        // Modulo: floor(i / stride) % shape[d]
-        let shape_d = shape[d] as f64;
-        let scaled = client.mul_scalar(&floored, 1.0 / shape_d)?;
-        let floored2 = client.floor(&scaled)?;
-        let subtract = client.mul_scalar(&floored2, shape_d)?;
-        let coords = client.sub(&floored, &subtract)?;
-
-        // Weighted coords = input * coord
-        let weighted = client.mul(&flat_input, &coords)?;
-
-        // Scatter-sum weighted coords per label
-        let weighted_sum = client.scatter_reduce(
-            &dst_zeros,
-            0,
-            &indices,
-            &weighted,
-            ScatterReduceOp::Sum,
-            true,
-        )?;
-
-        // center = weighted_sum / total_weight (0 where weight is 0)
-        let zero_mask = client.eq(
-            &total_weights,
-            &Tensor::from_slice(&vec![0.0; num_labels], &[num_labels], device)?,
-        )?;
-        let center = client.div(&weighted_sum, &total_weights)?;
-        let zero_tensor = Tensor::from_slice(&vec![0.0; num_labels], &[num_labels], device)?;
-        let center = client.where_cond(&zero_mask, &zero_tensor, &center)?;
-
-        results.push(center);
+        let coords: Vec<f64> = (0..values.numel())
+            .map(|i| (i / stride % size) as f64)
+            .collect();
+        let coords = Tensor::from_slice(&coords, &[coords.len()], device)?;
+        let moment = sum_bins(client, &client.mul(&values, &coords)?, &bins, num_labels)?;
+        let center = client.div(&moment, &mass)?;
+        centers.push(client.where_cond(&empty, &zeros, &center)?);
     }
-
-    // Stack results into [num_labels, ndim]
-    // Reshape each [num_labels] -> [num_labels, 1], then concatenate along dim 1
-    let mut stacked = results[0].reshape(&[num_labels, 1])?;
-    for r in &results[1..] {
-        let col = r.reshape(&[num_labels, 1])?;
-        stacked = client.cat(&[&stacked, &col], 1)?;
-    }
-
-    client.cast(&stacked, dtype)
+    let columns: Vec<&Tensor<R>> = centers.iter().collect();
+    client.cast(&client.stack(&columns, 1)?, input.dtype())
 }

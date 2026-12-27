@@ -1,50 +1,34 @@
 //! Consistent initial condition computation for DAE solvers.
 //!
 //! For a DAE F(t, y, y') = 0, user-provided (y0, yp0) may not satisfy
-//! F(t0, y0, yp0) = 0. This module provides Newton iteration to refine
-//! the initial conditions to consistency.
-//!
-//! # Strategy (IDA-style)
-//!
-//! Given variable classifications:
-//! - Fix differential variables in y0 (user-specified values)
-//! - Solve for: algebraic variables in y0 AND all components of yp0
-//!
-//! Without classifications, we fix all of y0 and solve only for yp0.
+//! F(t0, y0, yp0) = 0. Newton's method then changes the values that the
+//! equations determine: `y'` of the differential variables and `y` of the
+//! algebraic ones. The `y` of differential variables stays as given.
 
 use numr::autograd::DualTensor;
 use numr::dtype::DType;
 use numr::error::Result;
-use numr::ops::{LinalgOps, ScalarOps, TensorOps, UtilityOps};
-use numr::runtime::{Runtime, RuntimeClient};
+use numr::runtime::Runtime;
 use numr::tensor::Tensor;
 
+use crate::common::host_f64;
 use crate::integrate::error::{IntegrateError, IntegrateResult};
 use crate::integrate::ode::{DAEOptions, DAEVariableType};
 
-use super::dae_jacobian::eval_dae_primal;
+use super::dae_jacobian::{dae_partials, eval_dae_primal};
 use super::jacobian::compute_norm_scalar;
+use super::stiff_client::StiffSolverClient;
 
-/// Refine initial conditions to satisfy F(t0, y0, yp0) ≈ 0.
+/// Refine initial conditions to satisfy F(t0, y0, yp0) = 0.
 ///
-/// Uses Newton iteration to find consistent (y0, yp0) starting from the
-/// user's guess. The strategy depends on variable type classifications:
+/// Without variable types in the options, the variables whose `y'` does not
+/// enter the equations at the start count as algebraic.
 ///
-/// - With classifications: Fix differential vars in y, solve for algebraic y and all yp
-/// - Without classifications: Fix all y, solve only for yp
+/// Returns the refined `y0` and `yp0`, and the number of iterations.
 ///
-/// # Arguments
+/// # Errors
 ///
-/// * `client` - Runtime client
-/// * `f` - DAE residual function
-/// * `t0` - Initial time
-/// * `y0` - Initial guess for state
-/// * `yp0` - Initial guess for derivative
-/// * `dae_options` - Options including variable types and IC tolerance
-///
-/// # Returns
-///
-/// Tuple of (refined_y0, refined_yp0, number_of_iterations)
+/// An error when `f` fails or the iteration does not converge.
 pub fn compute_consistent_ic<R, C, F>(
     client: &C,
     f: &F,
@@ -55,192 +39,58 @@ pub fn compute_consistent_ic<R, C, F>(
 ) -> IntegrateResult<(Tensor<R>, Tensor<R>, usize)>
 where
     R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + LinalgOps<R> + UtilityOps<R> + RuntimeClient<R>,
+    C: StiffSolverClient<R>,
     F: Fn(&DualTensor<R>, &DualTensor<R>, &DualTensor<R>, &C) -> Result<DualTensor<R>>,
 {
-    let device = client.device();
-    let n = y0.shape()[0];
-    let t = Tensor::<R>::from_slice(&[t0], &[1], device)?;
+    let n = y0.numel();
+    let t = Tensor::<R>::from_slice(&[t0], &[1], client.device())?;
+    let (mut y, mut yp) = (y0.clone(), yp0.clone());
+    // 1 for the variables whose y' is unknown, 0 for those whose y is.
+    let mut moving: Option<Tensor<R>> = None;
+    for iteration in 0.. {
+        let residual = eval_dae_primal(client, f, &t, &y, &yp)?;
+        let size = compute_norm_scalar(client, &residual, 2.0)?;
+        if size < dae_options.ic_tol {
+            return Ok((y, yp, iteration));
+        }
+        let failed = IntegrateError::InconsistentInitialConditions {
+            residual_norm: size,
+            tolerance: dae_options.ic_tol,
+            iterations: iteration,
+        };
+        if iteration >= dae_options.max_ic_iter || !size.is_finite() {
+            return Err(failed);
+        }
 
-    // Check initial residual
-    let residual = eval_dae_primal(client, f, &t, y0, yp0).map_err(to_integrate_err)?;
-    let res_norm = compute_norm_scalar(client, &residual, 2.0).map_err(to_integrate_err)?;
-
-    // If already consistent, return immediately
-    if res_norm < dae_options.ic_tol {
-        return Ok((y0.clone(), yp0.clone(), 0));
-    }
-
-    // Determine which variables to solve for
-    // Without variable types: fix y, solve for yp
-    // With variable types: fix differential y, solve for algebraic y and all yp
-    // If all variables are differential, just use yp-only path
-    let (fix_y_mask, solve_for_yp_only) = match &dae_options.variable_types {
-        Some(types) => {
-            let has_algebraic = types.contains(&DAEVariableType::Algebraic);
-            if !has_algebraic {
-                // All differential - use simple yp-only path
-                (None, true)
-            } else {
-                let mask: Vec<f64> = types
-                    .iter()
-                    .map(|t| {
-                        if *t == DAEVariableType::Differential {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect();
-                (Some(Tensor::<R>::from_slice(&mask, &[n], device)?), false)
+        let (dy, dyp) = dae_partials(client, f, &t, &y, &yp)?;
+        let moving = match &moving {
+            Some(m) => m,
+            None => {
+                let mask: Vec<f64> = match &dae_options.variable_types {
+                    Some(types) => types
+                        .iter()
+                        .map(|t| f64::from(*t == DAEVariableType::Differential))
+                        .collect(),
+                    None => host_f64(&client.sum(&client.abs(&dyp)?, &[0], false)?)?
+                        .iter()
+                        .map(|&weight| f64::from(weight != 0.0))
+                        .collect(),
+                };
+                moving.insert(Tensor::from_slice(&mask, &[n], client.device())?)
             }
-        }
-        None => (None, true),
-    };
-
-    let mut y = y0.clone();
-    let mut yp = yp0.clone();
-
-    for iter in 0..dae_options.max_ic_iter {
-        // Evaluate residual
-        let residual = eval_dae_primal(client, f, &t, &y, &yp).map_err(to_integrate_err)?;
-        let res_norm = compute_norm_scalar(client, &residual, 2.0).map_err(to_integrate_err)?;
-
-        if res_norm < dae_options.ic_tol {
-            return Ok((y, yp, iter + 1));
-        }
-
-        if solve_for_yp_only {
-            // Simple case: only solve for yp
-            // Newton: yp_new = yp - J_yp^{-1} * F
-            // Compute J_yp = ∂F/∂y'
-            let j_yp = compute_ic_jacobian_yp(client, f, &t, &y, &yp).map_err(to_integrate_err)?;
-
-            // Solve J_yp * delta = -residual
-            let neg_res = client
-                .mul_scalar(&residual, -1.0)
-                .map_err(to_integrate_err)?;
-            let neg_res_col = neg_res.reshape(&[n, 1]).map_err(to_integrate_err)?;
-            let delta_col = client
-                .solve(&j_yp, &neg_res_col)
-                .map_err(to_integrate_err)?;
-            let delta = delta_col.reshape(&[n]).map_err(to_integrate_err)?;
-
-            yp = client.add(&yp, &delta).map_err(to_integrate_err)?;
-        } else {
-            // General case: solve for algebraic y and all yp
-            // Build combined system with 2n unknowns: [y_alg, yp]
-            // We solve for delta_y_alg and delta_yp together
-
-            // For simplicity, use a sequential approach:
-            // 1. Fix differential y, compute J_yp
-            // 2. Compute contribution from algebraic y using J_y_alg
-            // This is a simplified Newton that works for index-1 DAEs
-
-            // Full Newton would require forming a larger Jacobian, but for IC
-            // computation we can iterate between y_alg and yp updates
-
-            // Compute full Jacobians
-            let (j_y, j_yp) =
-                compute_ic_jacobians(client, f, &t, &y, &yp).map_err(to_integrate_err)?;
-
-            // For index-1 DAEs, J_yp is typically non-singular for differential vars
-            // and J_y for algebraic vars. We solve the combined system:
-            // [J_y J_yp] [delta_y; delta_yp] = -F
-
-            // Simplified approach: use J = J_y + J_yp and solve for combined delta
-            // then apply mask to separate y and yp updates
-            let j_combined = client.add(&j_y, &j_yp).map_err(to_integrate_err)?;
-
-            let neg_res = client
-                .mul_scalar(&residual, -1.0)
-                .map_err(to_integrate_err)?;
-            let neg_res_col = neg_res.reshape(&[n, 1]).map_err(to_integrate_err)?;
-            let delta_col = client
-                .solve(&j_combined, &neg_res_col)
-                .map_err(to_integrate_err)?;
-            let delta = delta_col.reshape(&[n]).map_err(to_integrate_err)?;
-
-            // Apply updates based on variable types
-            // Differential y: no change, Algebraic y: update
-            // All yp: update
-            if let Some(ref mask) = fix_y_mask {
-                // delta_y_alg = (1 - mask) * delta (algebraic vars)
-                let ones = Tensor::<R>::ones(&[n], DType::F64, client.device())?;
-                let inv_mask = client.sub(&ones, mask).map_err(to_integrate_err)?;
-                let delta_y = client.mul(&inv_mask, &delta).map_err(to_integrate_err)?;
-                y = client.add(&y, &delta_y).map_err(to_integrate_err)?;
-            }
-
-            // Update yp (always)
-            yp = client.add(&yp, &delta).map_err(to_integrate_err)?;
-        }
+        };
+        // Column j is dF/dy'_j or dF/dy_j, whichever is unknown.
+        let still = client.add_scalar(&client.neg(moving)?, 1.0)?;
+        let matrix = client.add(&client.mul(&dyp, moving)?, &client.mul(&dy, &still)?)?;
+        let rhs = client.neg(&residual)?.reshape(&[n, 1])?;
+        let Ok(change) = client.solve(&matrix, &rhs) else {
+            return Err(failed);
+        };
+        let change = change.reshape(&[n])?;
+        y = client.add(&y, &client.mul(&change, &still)?)?;
+        yp = client.add(&yp, &client.mul(&change, moving)?)?;
     }
-
-    // Failed to converge
-    let final_residual = eval_dae_primal(client, f, &t, &y, &yp).map_err(to_integrate_err)?;
-    let final_norm = compute_norm_scalar(client, &final_residual, 2.0).map_err(to_integrate_err)?;
-
-    Err(IntegrateError::InconsistentInitialConditions {
-        residual_norm: final_norm,
-        tolerance: dae_options.ic_tol,
-        iterations: dae_options.max_ic_iter,
-    })
-}
-
-/// Compute ∂F/∂y' for IC computation.
-fn compute_ic_jacobian_yp<R, C, F>(
-    client: &C,
-    f: &F,
-    t: &Tensor<R>,
-    y: &Tensor<R>,
-    yp: &Tensor<R>,
-) -> Result<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: TensorOps<R> + RuntimeClient<R>,
-    F: Fn(&DualTensor<R>, &DualTensor<R>, &DualTensor<R>, &C) -> Result<DualTensor<R>>,
-{
-    use crate::common::jacobian::jacobian_autograd;
-
-    let t_dual = DualTensor::new(t.clone(), None);
-    let y_const = DualTensor::new(y.clone(), None);
-
-    jacobian_autograd(client, |yp_dual, c| f(&t_dual, &y_const, yp_dual, c), yp)
-}
-
-/// Compute both ∂F/∂y and ∂F/∂y' for IC computation.
-fn compute_ic_jacobians<R, C, F>(
-    client: &C,
-    f: &F,
-    t: &Tensor<R>,
-    y: &Tensor<R>,
-    yp: &Tensor<R>,
-) -> Result<(Tensor<R>, Tensor<R>)>
-where
-    R: Runtime<DType = DType>,
-    C: TensorOps<R> + RuntimeClient<R>,
-    F: Fn(&DualTensor<R>, &DualTensor<R>, &DualTensor<R>, &C) -> Result<DualTensor<R>>,
-{
-    use crate::common::jacobian::jacobian_autograd;
-
-    let t_dual = DualTensor::new(t.clone(), None);
-    let yp_const = DualTensor::new(yp.clone(), None);
-
-    let j_y = jacobian_autograd(client, |y_dual, c| f(&t_dual, y_dual, &yp_const, c), y)?;
-
-    let t_dual_2 = DualTensor::new(t.clone(), None);
-    let y_const = DualTensor::new(y.clone(), None);
-
-    let j_yp = jacobian_autograd(client, |yp_dual, c| f(&t_dual_2, &y_const, yp_dual, c), yp)?;
-
-    Ok((j_y, j_yp))
-}
-
-fn to_integrate_err(e: numr::error::Error) -> IntegrateError {
-    IntegrateError::InvalidInput {
-        context: format!("Tensor operation error: {}", e),
-    }
+    unreachable!("the iterations are limited")
 }
 
 #[cfg(test)]

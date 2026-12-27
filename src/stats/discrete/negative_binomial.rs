@@ -94,22 +94,10 @@ impl Distribution for NegativeBinomial {
     }
 
     fn entropy(&self) -> f64 {
-        // No closed form; compute numerically or return approximation
-        // For large r, approximately normal approximation entropy
-        // Using exact computation for moderate r
-        let mut h = 0.0;
-        let mut k = 0_u64;
-        let mut total_prob = 0.0;
-
-        while total_prob < 0.9999 && k < 10000 {
-            let p_k = self.pmf(k);
-            if p_k > 1e-300 {
-                h -= p_k * p_k.ln();
-            }
-            total_prob += p_k;
-            k += 1;
+        if self.var() > super::NORMAL_ENTROPY_VARIANCE {
+            return 0.5 * (2.0 * std::f64::consts::PI * std::f64::consts::E * self.var()).ln();
         }
-        h
+        super::entropy_by_sum(self.mode() as u64, u64::MAX, |k| self.log_pmf(k))
     }
 
     fn median(&self) -> f64 {

@@ -130,7 +130,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(labels.shape(), &[6]);
-        let labels_vec: Vec<f64> = labels.to_vec();
+        let labels_vec: Vec<i64> = labels.to_vec();
         // Points in same group should have same label
         assert_eq!(labels_vec[0], labels_vec[1]);
         assert_eq!(labels_vec[1], labels_vec[2]);
@@ -140,7 +140,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "leaves_list requires scipy-convention cluster IDs in linkage matrix (n+step)"]
     fn test_leaves_list() {
         let (client, device) = setup();
 

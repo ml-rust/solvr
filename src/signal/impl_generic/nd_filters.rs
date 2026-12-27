@@ -54,10 +54,12 @@ where
     let shape = input.shape().to_vec();
     let ndim = shape.len();
     let kernel_len = kernel_1d.shape()[0];
-    let pad_size = kernel_len / 2;
+    // An even kernel reaches one element further back than forward.
+    let before = kernel_len / 2;
+    let after = kernel_len - 1 - before;
 
     // 1. Pad along the target axis with boundary mode
-    let padded = pad_axis_impl(client, input, axis as isize, pad_size, pad_size, mode)?;
+    let padded = pad_axis_impl(client, input, axis as isize, before, after, mode)?;
     let padded_shape = padded.shape().to_vec();
 
     // 2. Reshape to (batch, 1, axis_len) for conv1d
@@ -149,6 +151,12 @@ where
         }
 
         let kernel = gaussian_kernel_1d(client, sigmas[axis], orders[axis], truncate, dtype)?;
+        // conv1d does not reflect the kernel, which only the odd orders notice.
+        let kernel = if orders[axis] % 2 == 1 {
+            client.mul_scalar(&kernel, -1.0)?
+        } else {
+            kernel
+        };
         result = convolve_along_axis(client, &result, &kernel, axis, mode)?;
     }
 
@@ -302,40 +310,59 @@ where
         return maximum_filter_impl(client, input, size, mode);
     }
 
-    // General percentile: apply separable rank filter along each axis
-    let sizes = expand_sizes(size, ndim);
-    let mut result = input.clone();
-
-    for (axis, &size_val) in sizes.iter().enumerate() {
-        if size_val <= 1 {
-            continue;
-        }
-        result = rank_filter_axis_impl(
-            client,
-            &result,
-            axis,
-            size_val,
-            mode,
-            RankOp::Percentile(percentile),
-        )?;
+    // Unlike the minimum and the maximum, a percentile of a box is not the
+    // percentile of its rows' percentiles, so every element sorts its whole box.
+    let mut sizes = expand_sizes(size, ndim);
+    sizes.iter_mut().for_each(|s| *s = (*s).max(1));
+    let window = sizes
+        .iter()
+        .try_fold(1usize, |acc, &s| acc.checked_mul(s))
+        .filter(|w| w.checked_mul(input.numel()).is_some())
+        .ok_or_else(|| Error::InvalidArgument {
+            arg: "size",
+            reason: format!("a window of {sizes:?} is too large"),
+        })?;
+    let mut padded = input.contiguous()?;
+    for (axis, &s) in sizes.iter().enumerate() {
+        padded = pad_axis_impl(client, &padded, axis as isize, s / 2, s - 1 - s / 2, mode)?;
     }
 
-    Ok(result)
+    let mut shifted: Vec<Tensor<R>> = Vec::new();
+    shifted
+        .try_reserve_exact(window)
+        .map_err(|_| Error::InvalidArgument {
+            arg: "size",
+            reason: format!("a window of {sizes:?} does not fit in memory"),
+        })?;
+    for position in 0..window {
+        let mut rest = position;
+        let mut view = padded.clone();
+        for axis in (0..ndim).rev() {
+            view = view.narrow(axis as isize, rest % sizes[axis], input.shape()[axis])?;
+            rest /= sizes[axis];
+        }
+        shifted.push(view);
+    }
+    let refs: Vec<&Tensor<R>> = shifted.iter().collect();
+    let boxes = client.stack(&refs, ndim as isize)?;
+    let sorted = client.sort(&boxes, ndim as isize, false)?;
+    let rank = ((percentile / 100.0) * (window - 1) as f64).round() as usize;
+    sorted
+        .narrow(ndim as isize, rank.min(window - 1), 1)?
+        .squeeze(Some(ndim as isize))
+        .contiguous()
 }
 
-/// What rank operation to perform.
+/// Which extreme of the window to keep.
+#[derive(Clone, Copy)]
 enum RankOp {
     Min,
     Max,
-    Percentile(f64),
 }
 
-/// Apply a rank filter along a single axis using padding + reduce.
+/// Replace each element by the extreme of the window around it along one axis.
 ///
-/// For Min/Max, this is efficient: pad, then take running min/max via
-/// sequential narrow + minimum/maximum operations.
-///
-/// For Percentile, we gather window elements, sort, and select.
+/// Doubling the window until it covers the full size takes log2(size) steps.
 fn rank_filter_axis_impl<R, C>(
     client: &C,
     input: &Tensor<R>,
@@ -346,56 +373,26 @@ fn rank_filter_axis_impl<R, C>(
 ) -> Result<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    C: ScalarOps<R> + ShapeOps<R> + ReduceOps<R> + SortingOps<R> + UtilityOps<R> + RuntimeClient<R>,
+    C: ScalarOps<R> + ShapeOps<R> + RuntimeClient<R>,
 {
     let half = window_size / 2;
+    let axis = axis as isize;
+    let extreme = |a: &Tensor<R>, b: &Tensor<R>| match op {
+        RankOp::Min => client.minimum(a, b),
+        RankOp::Max => client.maximum(a, b),
+    };
 
-    // Pad along the axis
-    let padded = pad_axis_impl(client, input, axis as isize, half, half, mode)?;
-
-    // Collect shifted versions and reduce
-    let original_len = input.shape()[axis];
-
-    match op {
-        RankOp::Min => {
-            // Start with the first window position, iteratively take minimum
-            let mut result = padded.narrow(axis as isize, 0, original_len)?;
-            for i in 1..window_size {
-                let shifted = padded.narrow(axis as isize, i, original_len)?;
-                result = client.minimum(&result, &shifted)?;
-            }
-            Ok(result)
-        }
-        RankOp::Max => {
-            let mut result = padded.narrow(axis as isize, 0, original_len)?;
-            for i in 1..window_size {
-                let shifted = padded.narrow(axis as isize, i, original_len)?;
-                result = client.maximum(&result, &shifted)?;
-            }
-            Ok(result)
-        }
-        RankOp::Percentile(pct) => {
-            // Stack all window positions, sort along window dim, pick percentile index
-            let mut windows: Vec<Tensor<R>> = Vec::with_capacity(window_size);
-            for i in 0..window_size {
-                windows.push(padded.narrow(axis as isize, i, original_len)?);
-            }
-            let refs: Vec<&Tensor<R>> = windows.iter().collect();
-
-            // Stack along a new last dimension
-            let stacked = client.stack(&refs, input.ndim() as isize)?;
-
-            // Sort along the last dimension (the window dimension)
-            let window_dim = input.ndim() as isize; // new dim added by stack
-            let sorted = client.sort(&stacked, window_dim, false)?;
-
-            // Pick element at percentile position
-            let idx = ((pct / 100.0) * (window_size - 1) as f64).round() as usize;
-            let idx = idx.min(window_size - 1);
-
-            let selected = sorted.narrow(window_dim, idx, 1)?;
-            let squeezed = selected.squeeze(Some(window_dim));
-            Ok(squeezed.contiguous()?)
-        }
+    // result[i] is the extreme of padded[i..i + covered].
+    let mut result = pad_axis_impl(client, input, axis, half, window_size - 1 - half, mode)?;
+    let mut covered = 1;
+    while covered < window_size {
+        let step = covered.min(window_size - covered);
+        let len = result.shape()[axis as usize] - step;
+        result = extreme(
+            &result.narrow(axis, 0, len)?,
+            &result.narrow(axis, step, len)?,
+        )?;
+        covered += step;
     }
+    Ok(result)
 }

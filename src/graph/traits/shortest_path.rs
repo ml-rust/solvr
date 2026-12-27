@@ -22,7 +22,7 @@ pub trait ShortestPathAlgorithms<R: Runtime<DType = DType>> {
 
     /// Bellman-Ford algorithm for single-source shortest paths.
     ///
-    /// Handles negative edge weights. Detects negative cycles.
+    /// Handles negative edge weights. A negative cycle is an error.
     /// GPU-parallel via scatter_reduce edge relaxation.
     ///
     /// # Complexity

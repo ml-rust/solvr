@@ -2,6 +2,7 @@
 //!
 //! Provides algorithms for signal analysis and transformation.
 use crate::DType;
+use crate::common::host_vec;
 
 use numr::error::Result;
 use numr::runtime::Runtime;
@@ -118,8 +119,8 @@ impl<R: Runtime<DType = DType>> HilbertResult<R> {
     ///
     /// Computes `sqrt(real² + imag²)`.
     pub fn envelope(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = self.real.to_vec();
-        let im: Vec<f64> = self.imag.to_vec();
+        let re: Vec<f64> = host_vec(&self.real)?;
+        let im: Vec<f64> = host_vec(&self.imag)?;
         let n = re.len();
 
         let env: Vec<f64> = re
@@ -136,8 +137,8 @@ impl<R: Runtime<DType = DType>> HilbertResult<R> {
     ///
     /// Computes `atan2(imag, real)`.
     pub fn instantaneous_phase(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = self.real.to_vec();
-        let im: Vec<f64> = self.imag.to_vec();
+        let re: Vec<f64> = host_vec(&self.real)?;
+        let im: Vec<f64> = host_vec(&self.imag)?;
         let n = re.len();
 
         let phase: Vec<f64> = re
@@ -154,8 +155,8 @@ impl<R: Runtime<DType = DType>> HilbertResult<R> {
     ///
     /// Computes the derivative of the unwrapped phase.
     pub fn instantaneous_frequency(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = self.real.to_vec();
-        let im: Vec<f64> = self.imag.to_vec();
+        let re: Vec<f64> = host_vec(&self.real)?;
+        let im: Vec<f64> = host_vec(&self.imag)?;
         let n = re.len();
 
         // Compute phase

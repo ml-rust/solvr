@@ -20,7 +20,7 @@
 //! ```
 
 mod cpu;
-mod impl_generic;
+pub(crate) mod impl_generic;
 mod traits;
 
 #[cfg(feature = "cuda")]

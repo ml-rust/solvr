@@ -71,6 +71,8 @@ pub trait OptimizationAlgorithms<R: Runtime<DType = DType>> {
         DF: Fn(f64) -> f64;
 
     /// Brent's method for scalar minimization.
+    ///
+    /// Without a bracket `(a, b, c)` it walks downhill from 0 or 1 to find one.
     fn minimize_scalar_brent<F>(
         &self,
         f: F,

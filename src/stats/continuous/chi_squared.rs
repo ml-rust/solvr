@@ -94,8 +94,7 @@ impl Distribution for ChiSquared {
     }
 
     fn median(&self) -> f64 {
-        // Approximation: k * (1 - 2/(9k))³
-        self.k * (1.0 - 2.0 / (9.0 * self.k)).powi(3)
+        self.ppf(0.5).unwrap_or(f64::NAN)
     }
 
     fn mode(&self) -> f64 {

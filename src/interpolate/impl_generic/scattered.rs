@@ -3,8 +3,12 @@
 //! Provides nearest-neighbor and linear interpolation for scattered data.
 
 use crate::interpolate::error::{InterpolateError, InterpolateResult};
+use crate::interpolate::impl_generic::clough_tocher::locate;
 use crate::interpolate::traits::scattered::ScatteredMethod;
-use numr::ops::{CompareOps, MatmulOps, ScalarOps, ShapeOps, TensorOps};
+use crate::spatial::traits::delaunay::DelaunayAlgorithms;
+use numr::ops::{
+    CompareOps, ConditionalOps, IndexingOps, MatmulOps, ScalarOps, ShapeOps, TensorOps,
+};
 use numr::prelude::DType;
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
@@ -19,7 +23,15 @@ pub fn griddata_impl<R, C>(
 ) -> InterpolateResult<Tensor<R>>
 where
     R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + CompareOps<R> + MatmulOps<R> + ShapeOps<R> + RuntimeClient<R>,
+    C: TensorOps<R>
+        + ScalarOps<R>
+        + CompareOps<R>
+        + ConditionalOps<R>
+        + IndexingOps<R>
+        + MatmulOps<R>
+        + ShapeOps<R>
+        + DelaunayAlgorithms<R>
+        + RuntimeClient<R>,
 {
     let p_shape = points.shape().to_vec();
     if p_shape.len() != 2 {
@@ -32,10 +44,10 @@ where
     let d = p_shape[1];
 
     let v_shape = values.shape().to_vec();
-    if v_shape[0] != n {
+    if v_shape.first() != Some(&n) {
         return Err(InterpolateError::ShapeMismatch {
             expected: n,
-            actual: v_shape[0],
+            actual: v_shape.first().copied().unwrap_or(0),
             context: "griddata: points vs values".to_string(),
         });
     }
@@ -51,7 +63,10 @@ where
 
     match method {
         ScatteredMethod::Nearest => nearest_interp(client, points, values, xi, n, d),
-        ScatteredMethod::Linear => linear_interp(client, points, values, xi, n, d),
+        ScatteredMethod::Linear => linear_interp(client, points, values, xi, d),
+        ScatteredMethod::InverseDistance => {
+            inverse_distance_interp(client, points, values, xi, n, d)
+        }
     }
 }
 
@@ -94,10 +109,60 @@ where
     Ok(result)
 }
 
-/// Linear interpolation for 2D scattered data.
-/// Uses inverse distance weighting with k nearest neighbors as a practical
-/// linear interpolation method that works in any dimension.
+/// Linear interpolation over the Delaunay triangles of points in the plane.
 fn linear_interp<R, C>(
+    client: &C,
+    points: &Tensor<R>,
+    values: &Tensor<R>,
+    xi: &Tensor<R>,
+    d: usize,
+) -> InterpolateResult<Tensor<R>>
+where
+    R: Runtime<DType = DType>,
+    C: ScalarOps<R>
+        + CompareOps<R>
+        + ConditionalOps<R>
+        + IndexingOps<R>
+        + DelaunayAlgorithms<R>
+        + RuntimeClient<R>,
+{
+    if d != 2 {
+        return Err(InterpolateError::InvalidParameter {
+            parameter: "method".to_string(),
+            message: format!(
+                "linear interpolation is for points in the plane, not in {d} dimensions; \
+                 InverseDistance works in any"
+            ),
+        });
+    }
+    let tri = client
+        .delaunay(points)
+        .map_err(|e| InterpolateError::NumericalError {
+            message: format!("Delaunay triangulation failed: {}", e),
+        })?;
+    let at = locate(client, &tri, xi)?;
+    let m = xi.shape()[0];
+    // One weight per query, over every column of the values.
+    let mut per_query = vec![1; values.shape().len()];
+    per_query[0] = m;
+    let mut result: Option<Tensor<R>> = None;
+    for (vertex, weight) in at.vertices.iter().zip(&at.weights) {
+        let value = client.index_select(values, 0, vertex)?;
+        let term = client.mul(&value, &weight.reshape(&per_query)?)?;
+        result = Some(match result {
+            Some(sum) => client.add(&sum, &term)?,
+            None => term,
+        });
+    }
+    let result = result.expect("a triangle has three vertices");
+    let shape = result.shape().to_vec();
+    let nan = Tensor::full_scalar(&shape, DType::F64, f64::NAN, client.device())?;
+    let inside = at.inside.reshape(&per_query)?.broadcast_to(&shape)?;
+    Ok(client.where_cond(&inside.contiguous()?, &result, &nan)?)
+}
+
+/// The mean of all values, weighed by the inverse square of the distance.
+fn inverse_distance_interp<R, C>(
     client: &C,
     points: &Tensor<R>,
     values: &Tensor<R>,
@@ -111,10 +176,6 @@ where
 {
     let device = client.device();
     let m = xi.shape()[0];
-
-    // For linear scattered interpolation we use inverse distance weighting (IDW)
-    // with p=2: w_j = 1/d_j^2, normalized.
-    // This is a practical approach that works on-device for any dimension.
 
     // Compute distance matrix [m, n]
     let xi_sq = sum_sq_rows(client, xi, d)?;
@@ -218,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn test_linear_idw_at_known_points() {
+    fn test_inverse_distance_at_centre() {
         let (device, client) = setup();
         let points = Tensor::<CpuRuntime>::from_slice(
             &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -231,8 +292,14 @@ mod tests {
 
         // At the center (0.5, 0.5), all 4 points are equidistant -> average
         let xi = Tensor::<CpuRuntime>::from_slice(&[0.5, 0.5], &[1, 2], &device).unwrap();
-        let result =
-            griddata_impl(&client, &points, &values, &xi, ScatteredMethod::Linear).unwrap();
+        let result = griddata_impl(
+            &client,
+            &points,
+            &values,
+            &xi,
+            ScatteredMethod::InverseDistance,
+        )
+        .unwrap();
         let vals: Vec<f64> = result.to_vec();
 
         // Average of [0, 1, 1, 2] = 1.0

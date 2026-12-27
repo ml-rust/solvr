@@ -3,6 +3,7 @@
 //! Provides deterministic Latin Hypercube Sampling (LHS) with optional
 //! Morris-Mitchell maximin distance optimization.
 
+use crate::common::host_vec;
 use numr::dtype::DType;
 use numr::runtime::Runtime;
 use numr::tensor::Tensor;
@@ -422,8 +423,8 @@ pub fn latin_hypercube_tensor<R: Runtime<DType = DType>>(
         });
     }
 
-    let lower_vec: Vec<f64> = lower.to_vec();
-    let upper_vec: Vec<f64> = upper.to_vec();
+    let lower_vec: Vec<f64> = host_vec(lower)?;
+    let upper_vec: Vec<f64> = host_vec(upper)?;
     let flat = latin_hypercube_flat(&lower_vec, &upper_vec, options)?;
     let dim = lower_vec.len();
 

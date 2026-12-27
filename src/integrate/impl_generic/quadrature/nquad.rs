@@ -3,6 +3,7 @@
 //! Provides dblquad, tplquad, and general nquad for multi-dimensional integrals
 //! using nested adaptive quadrature.
 use crate::DType;
+use crate::common::host_vec;
 
 use std::cell::Cell;
 
@@ -51,7 +52,7 @@ where
         client,
         |x_tensor| {
             // For each x value, compute the inner integral
-            let x_vec: Vec<f64> = x_tensor.to_vec();
+            let x_vec: Vec<f64> = host_vec(x_tensor)?;
             let n = x_vec.len();
             let mut results = Vec::with_capacity(n);
 
@@ -76,7 +77,7 @@ where
                 )?;
 
                 total_neval.set(total_neval.get() + inner_result.neval);
-                let inner_val: Vec<f64> = inner_result.integral.to_vec();
+                let inner_val: Vec<f64> = host_vec(&inner_result.integral)?;
                 results.push(inner_val[0]);
             }
 
@@ -157,7 +158,7 @@ where
         let outer = quad_impl(
             client,
             |x_tensor| {
-                let x_vec: Vec<f64> = x_tensor.to_vec();
+                let x_vec: Vec<f64> = host_vec(x_tensor)?;
                 let n = x_vec.len();
                 let mut results = Vec::with_capacity(n);
 
@@ -166,7 +167,7 @@ where
                         client,
                         |y_tensor| {
                             // Create coordinate tensor [n, 2]
-                            let y_vec: Vec<f64> = y_tensor.to_vec();
+                            let y_vec: Vec<f64> = host_vec(y_tensor)?;
                             let m = y_vec.len();
                             let mut coords = Vec::with_capacity(m * 2);
                             for &y in &y_vec {
@@ -180,7 +181,7 @@ where
                         &quad_options,
                     )?;
                     total_neval.set(total_neval.get() + inner.neval);
-                    let inner_val: Vec<f64> = inner.integral.to_vec();
+                    let inner_val: Vec<f64> = host_vec(&inner.integral)?;
                     results.push(inner_val[0]);
                 }
 
@@ -243,7 +244,7 @@ where
     quad_impl(
         client,
         |x_tensor| {
-            let x_vec: Vec<f64> = x_tensor.to_vec();
+            let x_vec: Vec<f64> = host_vec(x_tensor)?;
             let n = x_vec.len();
             let mut results = Vec::with_capacity(n);
 
@@ -262,7 +263,7 @@ where
                 let middle_result = quad_impl(
                     client,
                     |y_tensor| {
-                        let y_vec: Vec<f64> = y_tensor.to_vec();
+                        let y_vec: Vec<f64> = host_vec(y_tensor)?;
                         let m = y_vec.len();
                         let mut y_results = Vec::with_capacity(m);
 
@@ -292,7 +293,7 @@ where
                                 &quad_options,
                             )?;
 
-                            let inner_val: Vec<f64> = inner_result.integral.to_vec();
+                            let inner_val: Vec<f64> = host_vec(&inner_result.integral)?;
                             y_results.push(inner_val[0]);
                         }
 
@@ -303,7 +304,7 @@ where
                     &quad_options,
                 )?;
 
-                let middle_val: Vec<f64> = middle_result.integral.to_vec();
+                let middle_val: Vec<f64> = host_vec(&middle_result.integral)?;
                 results.push(middle_val[0]);
             }
 

@@ -2,6 +2,7 @@
 //!
 //! Computes Voronoi as dual of Delaunay triangulation.
 use crate::DType;
+use crate::common::host_vec;
 
 use crate::spatial::impl_generic::delaunay::delaunay_impl;
 use crate::spatial::traits::delaunay::Delaunay;
@@ -40,9 +41,9 @@ where
         });
     }
 
-    let points_data: Vec<f64> = tri.points.to_vec();
-    let simplices_data: Vec<i64> = tri.simplices.to_vec();
-    let neighbors_data: Vec<i64> = tri.neighbors.to_vec();
+    let points_data: Vec<f64> = host_vec(&tri.points)?;
+    let simplices_data: Vec<i64> = host_vec(&tri.simplices)?;
+    let neighbors_data: Vec<i64> = host_vec(&tri.neighbors)?;
     let n = tri.points.shape()[0];
     let n_simplices = tri.simplices.shape()[0];
     let device = tri.points.device();
@@ -115,7 +116,7 @@ where
     }
 
     // Find points with unbounded regions (on convex hull)
-    let hull_data: Vec<i64> = tri.convex_hull.to_vec();
+    let hull_data: Vec<i64> = host_vec(&tri.convex_hull)?;
     let hull_set: HashSet<i64> = hull_data.iter().copied().collect();
     let point_region: Vec<i64> = (0..n as i64).filter(|i| hull_set.contains(i)).collect();
 

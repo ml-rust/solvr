@@ -2,6 +2,7 @@
 //!
 //! Uses numr tensor ops - backend-optimized (SIMD on CPU, kernels on GPU).
 use crate::DType;
+use crate::common::len_1d;
 
 use crate::signal::traits::analysis::HilbertResult;
 use numr::algorithm::fft::{FftAlgorithms, FftDirection, FftNormalization};
@@ -29,7 +30,7 @@ where
         + ShapeOps<R>
         + RuntimeClient<R>,
 {
-    let n = x.shape()[0];
+    let n = len_1d(x, "x")?;
     let device = x.device();
 
     if n == 0 {

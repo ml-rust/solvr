@@ -3,6 +3,7 @@
 //! Gift wrapping for 2D, incremental convex hull for 3D.
 //! All heavy computation uses tensor operations - data stays on device.
 
+use crate::common::host_vec;
 use crate::spatial::traits::convex_hull::ConvexHull;
 use crate::spatial::{validate_points_2d, validate_points_dtype};
 use numr::dtype::DType;
@@ -623,7 +624,7 @@ where
     let visible = client.cast(&visible_raw, DType::U8)?;
 
     // Extract visible face indices
-    let visible_vec: Vec<u8> = visible.to_vec();
+    let visible_vec: Vec<u8> = host_vec(&visible)?;
     let result: Vec<usize> = visible_vec
         .iter()
         .enumerate()

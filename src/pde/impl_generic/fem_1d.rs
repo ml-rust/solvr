@@ -1,7 +1,7 @@
 //! 1D finite element method: -u'' = f(x) on `[a,b]` with Dirichlet BCs.
 //!
 //! Uses linear hat basis functions on an arbitrary node set.
-//! Assembles tridiagonal stiffness matrix, solves with dense solver.
+//! Assembles tridiagonal stiffness matrix, solves it by elimination.
 use crate::DType;
 
 use numr::ops::{LinalgOps, ScalarOps, TensorOps};
@@ -12,6 +12,7 @@ use crate::pde::error::{PdeError, PdeResult};
 use crate::pde::types::{BoundarySpec, FdmOptions, FemResult};
 
 use super::boundary::extract_dirichlet_1d_bcs;
+use super::time::grid_values;
 
 /// Solve 1D BVP: -u'' = f(x) using linear FEM.
 ///
@@ -37,8 +38,8 @@ where
         });
     }
 
-    let x_data: Vec<f64> = x_nodes.to_vec();
-    let f_data: Vec<f64> = f_rhs.to_vec();
+    let x_data = grid_values(x_nodes, &[n], "x_nodes")?;
+    let f_data = grid_values(f_rhs, &[n], "f_rhs")?;
 
     // Extract boundary values
     let (bc_left, bc_right) = extract_dirichlet_1d_bcs(boundary, "1D FEM")?;
@@ -47,74 +48,34 @@ where
     // For linear elements on [x_i, x_{i+1}] with length h_i:
     //   K_local = (1/h_i) * [[1, -1], [-1, 1]]
     //   F_local = (h_i/2) * [f_i, f_{i+1}]  (lumped load)
-    let n_interior = n - 2;
-
-    // Build dense matrix for the interior system (small enough for direct solve)
-    let mut k_data = vec![0.0; n_interior * n_interior];
-    let mut f_vec = vec![0.0; n_interior];
-
-    for e in 0..(n - 1) {
-        let h = x_data[e + 1] - x_data[e];
-        if h <= 0.0 {
+    let mut widths = Vec::with_capacity(n - 1);
+    for (e, pair) in x_data.windows(2).enumerate() {
+        let h = pair[1] - pair[0];
+        if !(h > 0.0 && h.is_finite()) {
             return Err(PdeError::InvalidGrid {
                 context: format!("Non-positive element length at element {}", e),
             });
         }
-
-        let ke = 1.0 / h;
-
-        // Map local nodes to global interior indices (shifted by -1 for BC elimination)
-        let global = [e as i64 - 1, e as i64]; // interior index = global - 1
-
-        // Load: lumped quadrature
-        let fe = [h * f_data[e] / 2.0, h * f_data[e + 1] / 2.0];
-
-        let local_k = [[ke, -ke], [-ke, ke]];
-
-        for (li, &gi) in global.iter().enumerate() {
-            if gi < 0 || gi >= n_interior as i64 {
-                // Boundary node: move to RHS
-                if gi < 0 {
-                    // Left boundary node (global 0)
-                    let other = global[1 - li];
-                    if other >= 0 && (other as usize) < n_interior {
-                        f_vec[other as usize] -= local_k[1 - li][li] * bc_left;
-                        f_vec[other as usize] += fe[1 - li];
-                    }
-                } else {
-                    // Right boundary node (global n-1)
-                    let other = global[1 - li];
-                    if other >= 0 && (other as usize) < n_interior {
-                        f_vec[other as usize] -= local_k[1 - li][li] * bc_right;
-                        f_vec[other as usize] += fe[1 - li];
-                    }
-                }
-                continue;
-            }
-
-            let gi_usize = gi as usize;
-            f_vec[gi_usize] += fe[li];
-
-            for (lj, &gj) in global.iter().enumerate() {
-                if gj >= 0 && (gj as usize) < n_interior {
-                    k_data[gi_usize * n_interior + gj as usize] += local_k[li][lj];
-                }
-            }
-        }
+        widths.push(h);
     }
 
-    // Solve K * u_interior = F
-    let k_tensor = Tensor::<R>::from_slice(&k_data, &[n_interior, n_interior], device)?;
-    let f_tensor = Tensor::<R>::from_slice(&f_vec, &[n_interior, 1], device)?;
-
-    let u_interior = client.solve(&k_tensor, &f_tensor).map_err(PdeError::from)?;
-    let u_int_data: Vec<f64> = u_interior.to_vec();
-
-    // Assemble full solution with boundary values
-    let mut full_solution = vec![0.0; n];
-    full_solution[0] = bc_left;
-    full_solution[1..(n_interior + 1)].copy_from_slice(&u_int_data[..n_interior]);
+    // Gaussian elimination on the three diagonals, stable without pivoting
+    // because the matrix is positive definite.
+    let mut pivots = vec![1.0; n];
+    let mut full_solution = vec![bc_left; n];
+    for i in 1..n - 1 {
+        let (before, after) = (1.0 / widths[i - 1], 1.0 / widths[i]);
+        let load = (widths[i - 1] + widths[i]) / 2.0 * f_data[i];
+        // Row 0 holds the boundary value, with nothing to the right of it.
+        let factor = before / pivots[i - 1];
+        let coupling = if i > 1 { before * factor } else { 0.0 };
+        pivots[i] = before + after - coupling;
+        full_solution[i] = load + factor * full_solution[i - 1];
+    }
     full_solution[n - 1] = bc_right;
+    for i in (1..n - 1).rev() {
+        full_solution[i] = (full_solution[i] + full_solution[i + 1] / widths[i]) / pivots[i];
+    }
 
     let solution = Tensor::<R>::from_slice(&full_solution, &[n], device)?;
 

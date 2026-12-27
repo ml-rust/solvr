@@ -49,10 +49,10 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + UnaryOps<R> + UtilityOps<R> + RuntimeClient<R>,
 {
-    if sigma <= 0.0 {
+    if !(sigma > 0.0 && sigma.is_finite()) {
         return Err(Error::InvalidArgument {
             arg: "sigma",
-            reason: "Gaussian sigma must be positive".to_string(),
+            reason: "Gaussian sigma must be positive and finite".to_string(),
         });
     }
 
@@ -63,7 +63,14 @@ where
         });
     }
 
-    let radius = (truncate * sigma + 0.5) as usize;
+    let reach = truncate * sigma + 0.5;
+    if !(0.0..=(u32::MAX / 2) as f64).contains(&reach) {
+        return Err(Error::InvalidArgument {
+            arg: "truncate",
+            reason: format!("a kernel reaching {reach} samples is not usable"),
+        });
+    }
+    let radius = reach as usize;
     let size = 2 * radius + 1;
 
     if size == 0 {
@@ -110,10 +117,10 @@ where
             let term1 = client.mul_scalar(&x2, inv_sigma4)?;
             let term2 = client.add_scalar(&term1, -inv_sigma2)?;
             let deriv = client.mul(&term2, &gaussian)?;
-            // Normalize so sum of x^2*kernel = 1
+            // Normalize so that the kernel takes x^2 to its second derivative, 2
             let x2_weighted = client.mul(&x2, &deriv)?;
             let x2_sum = client.sum(&x2_weighted, &[0], false)?;
-            client.div(&deriv, &x2_sum)
+            client.div(&deriv, &client.mul_scalar(&x2_sum, 0.5)?)
         }
         _ => {
             // Order 3: third derivative
@@ -133,7 +140,10 @@ where
             let factor = client.add(&t1, &t2)?;
             // Multiply by Gaussian
             let deriv = client.mul(&factor, &gaussian)?;
-            Ok(deriv)
+            // Normalize so that the kernel takes x^3 to its third derivative, 6;
+            // convolving reflects x, hence the sign
+            let moment = client.sum(&client.mul(&x3, &deriv)?, &[0], false)?;
+            client.div(&deriv, &client.mul_scalar(&moment, -1.0 / 6.0)?)
         }
     }
 }
@@ -160,7 +170,7 @@ where
     if size == 0 {
         return Err(Error::InvalidArgument {
             arg: "size",
-            reason: "Uniform kernel size must be positive".to_string(),
+            reason: "Uniform kernel size must be positive and finite".to_string(),
         });
     }
 

@@ -3,6 +3,7 @@
 //! Uses linear triangular basis functions with sparse global assembly.
 //! Element stiffness matrices are computed from vertex coordinates.
 use crate::DType;
+use crate::common::host_vec;
 
 use numr::algorithm::iterative::IterativeSolvers;
 use numr::error::Result;
@@ -15,6 +16,7 @@ use crate::pde::error::{PdeError, PdeResult};
 use crate::pde::types::{FdmOptions, FemResult};
 
 use super::solve_sparse::solve_sparse_system;
+use super::time::grid_values;
 
 /// Solve -nabla^2 u = f on a 2D triangular mesh.
 ///
@@ -58,11 +60,19 @@ where
     }
 
     // Extract data to CPU for assembly (API boundary - one-time cost)
-    let node_data: Vec<f64> = nodes.to_vec();
-    let elem_data: Vec<i64> = elements.to_vec();
-    let f_data: Vec<f64> = f_rhs.to_vec();
-    let bc_node_data: Vec<i64> = boundary_nodes.to_vec();
-    let bc_val_data: Vec<f64> = boundary_values.to_vec();
+    let node_data: Vec<f64> = host_vec(nodes)?;
+    let elem_data: Vec<i64> = host_vec(elements)?;
+    let f_data = grid_values(f_rhs, &[n_nodes], "f_rhs")?;
+    let bc_node_data: Vec<i64> = host_vec(boundary_nodes)?;
+    let bc_val_data = grid_values(boundary_values, &[bc_node_data.len()], "boundary_values")?;
+    for (parameter, indices) in [("elements", &elem_data), ("boundary_nodes", &bc_node_data)] {
+        if let Some(i) = indices.iter().find(|&&i| i < 0 || i >= n_nodes as i64) {
+            return Err(PdeError::InvalidParameter {
+                parameter: parameter.to_string(),
+                message: format!("node {i} does not exist among {n_nodes}"),
+            });
+        }
+    }
 
     // Build global stiffness matrix in COO format and load vector
     let mut rows = Vec::with_capacity(9 * n_elements);
@@ -87,7 +97,10 @@ where
         let area2 = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
         let area = area2.abs() / 2.0;
 
-        if area < 1e-15 {
+        let span = [x1 - x0, y1 - y0, x2 - x0, y2 - y0]
+            .iter()
+            .fold(0.0f64, |m, d| m.max(d.abs()));
+        if area.is_nan() || area <= 1e-14 * span * span {
             return Err(PdeError::SingularSystem {
                 context: format!("Degenerate triangle at element {}", e),
             });
@@ -126,11 +139,7 @@ where
     for (idx, &node_idx) in bc_node_data.iter().enumerate() {
         let ni = node_idx as usize;
         bc_set[ni] = true;
-        bc_vals_map[ni] = if idx < bc_val_data.len() {
-            bc_val_data[idx]
-        } else {
-            0.0
-        };
+        bc_vals_map[ni] = bc_val_data[idx];
     }
 
     // Filter COO entries: boundary rows become identity
@@ -197,9 +206,9 @@ fn coo_to_csr_with_dup<R: Runtime<DType = DType>>(
     device: &R::Device,
 ) -> Result<CsrData<R>> {
     let [nrows, _ncols] = shape;
-    let rows_vec: Vec<i64> = row_indices.to_vec();
-    let cols_vec: Vec<i64> = col_indices.to_vec();
-    let vals_vec: Vec<f64> = values.to_vec();
+    let rows_vec: Vec<i64> = host_vec(row_indices)?;
+    let cols_vec: Vec<i64> = host_vec(col_indices)?;
+    let vals_vec: Vec<f64> = host_vec(values)?;
     let nnz = rows_vec.len();
 
     // Sort entries by (row, col) and sum duplicates

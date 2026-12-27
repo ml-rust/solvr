@@ -140,6 +140,12 @@ pub fn validate_kernel_2d(kernel: &[usize], op: &'static str) -> Result<()> {
             reason: format!("{op} requires 2D kernel, got {}-D", kernel.len()),
         });
     }
+    if kernel.contains(&0) {
+        return Err(Error::InvalidArgument {
+            arg: "kernel",
+            reason: format!("{op} requires a non-empty kernel, got {kernel:?}"),
+        });
+    }
     Ok(())
 }
 
@@ -149,6 +155,12 @@ pub fn validate_stft_params(n_fft: usize, hop_length: usize, op: &'static str) -
         return Err(Error::InvalidArgument {
             arg: "n_fft",
             reason: format!("{op} requires n_fft to be a positive power of 2, got {n_fft}"),
+        });
+    }
+    if Vec::<[f64; 2]>::new().try_reserve_exact(n_fft).is_err() {
+        return Err(Error::InvalidArgument {
+            arg: "n_fft",
+            reason: format!("{op}: a transform of {n_fft} does not fit in memory"),
         });
     }
     if hop_length == 0 {

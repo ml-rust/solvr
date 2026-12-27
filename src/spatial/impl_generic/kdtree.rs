@@ -3,6 +3,7 @@
 //! KDTree construction and query using tensor operations.
 //! Data stays on device throughout all operations.
 
+use crate::common::host_vec;
 use crate::spatial::traits::kdtree::{KDTree, KDTreeOptions, KNNResult, RadiusResult};
 use crate::spatial::{validate_k, validate_points_2d, validate_points_dtype, validate_radius};
 use numr::dtype::DType;
@@ -168,7 +169,7 @@ where
         leaf_sizes.push(n as i64);
 
         // Extract leaf indices (this is unavoidable - we need the final ordering)
-        let indices_vec: Vec<i64> = indices.to_vec();
+        let indices_vec: Vec<i64> = host_vec(indices)?;
         point_indices.extend(indices_vec);
 
         return Ok(current_node);
@@ -184,7 +185,7 @@ where
     let split_dim_tensor = client.argmax(&ranges, 0, false)?; // scalar
 
     // Extract split dimension (small scalar transfer)
-    let split_dim_vec: Vec<i64> = split_dim_tensor.to_vec();
+    let split_dim_vec: Vec<i64> = host_vec(&split_dim_tensor)?;
     let split_dim = split_dim_vec[0] as usize;
 
     // Get values along split dimension
@@ -204,7 +205,7 @@ where
     let median_value_tensor = client.index_select(&split_col, 0, &median_pos)?;
 
     // Extract median value (small scalar transfer)
-    let split_value_vec: Vec<f64> = median_value_tensor.to_vec();
+    let split_value_vec: Vec<f64> = host_vec(&median_value_tensor)?;
     let split_value = split_value_vec[0];
 
     // Record node info

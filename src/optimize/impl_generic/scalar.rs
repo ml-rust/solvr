@@ -221,6 +221,24 @@ where
     })
 }
 
+/// Three points around a minimum, found by growing steps downhill from 0 or 1.
+fn walk_downhill<F: Fn(f64) -> f64>(f: &F) -> (f64, f64, f64) {
+    let (mut a, mut b, mut lowest) = (0.0, 1.0, f(1.0));
+    let start = f(0.0);
+    if start < lowest {
+        (a, b, lowest) = (1.0, 0.0, start);
+    }
+    loop {
+        let c = b + std::f64::consts::GOLDEN_RATIO * (b - a);
+        let next = f(c);
+        // The limit is for a function that falls without end.
+        if next >= lowest || next.is_nan() || c.abs() > 1e100 {
+            return (a, b, c);
+        }
+        (a, b, lowest) = (b, c, next);
+    }
+}
+
 /// Brent's method for scalar minimization.
 pub fn minimize_scalar_brent_impl<F>(
     f: F,
@@ -232,17 +250,8 @@ where
 {
     let golden = 0.381966011250105;
 
-    let (mut a, mut b) = if let Some((xa, _, xc)) = bracket {
-        (xa.min(xc), xa.max(xc))
-    } else {
-        (0.0, 1.0)
-    };
-
-    let mut x = if let Some((_, xb, _)) = bracket {
-        xb
-    } else {
-        a + golden * (b - a)
-    };
+    let (xa, mut x, xc) = bracket.unwrap_or_else(|| walk_downhill(&f));
+    let (mut a, mut b) = (xa.min(xc), xa.max(xc));
 
     let mut w = x;
     let mut v = x;

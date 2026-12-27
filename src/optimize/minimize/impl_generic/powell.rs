@@ -9,8 +9,8 @@ use numr::tensor::Tensor;
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::minimize::MinimizeOptions;
 
-use super::helpers::{TensorMinimizeResult, line_search_tensor};
-use super::utils::{SINGULAR_THRESHOLD, tensor_norm};
+use super::helpers::{TensorMinimizeResult, line_minimum};
+use super::utils::SINGULAR_THRESHOLD;
 
 /// Powell's method for minimization using tensors.
 ///
@@ -56,7 +56,7 @@ where
             let direction = extract_row(client, &directions, i)?;
 
             // Line search along this direction
-            let (x_new, fx_new, evals) = line_search_tensor(client, &f, &x, &direction, fx)?;
+            let (x_new, fx_new, evals) = line_minimum(client, &f, &x, &direction, fx)?;
             nfev += evals;
 
             let decrease = fx - fx_new;
@@ -82,20 +82,22 @@ where
             });
         }
 
-        // Compute new direction: x - x_start
-        let new_direction =
-            client
-                .sub(&x, &x_start)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("powell: new direction - {}", e),
-                })?;
-        let new_dir_norm =
-            tensor_norm(client, &new_direction).map_err(|e| OptimizeError::NumericalError {
-                message: format!("powell: direction norm - {}", e),
-            })?;
-
-        if new_dir_norm > SINGULAR_THRESHOLD {
-            // Update direction set: shift directions and add new one
+        // Go as far again the way this round went. If that is still downhill, and
+        // the round was not the work of a single direction, replace that direction.
+        let moved = |e| OptimizeError::NumericalError {
+            message: format!("powell: new direction - {e}"),
+        };
+        let new_direction = client.sub(&x, &x_start).map_err(moved)?;
+        let beyond = client.add(&x, &new_direction).map_err(moved)?;
+        let f_beyond = f(&beyond).map_err(moved)?;
+        nfev += 1;
+        let gained = fx_start - fx - max_decrease;
+        let curve = 2.0 * (fx_start - 2.0 * fx + f_beyond) * gained * gained;
+        if f_beyond < fx_start && curve < max_decrease * (fx_start - f_beyond).powi(2) {
+            let (x_new, fx_new, evals) = line_minimum(client, &f, &x, &new_direction, fx)?;
+            nfev += evals;
+            x = x_new;
+            fx = fx_new;
             directions =
                 update_direction_set(client, &directions, max_decrease_idx, &new_direction, n)?;
         }

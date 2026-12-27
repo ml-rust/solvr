@@ -165,32 +165,17 @@ impl TruncatedNormal {
 
 impl Distribution for TruncatedNormal {
     fn mean(&self) -> f64 {
-        let phi_alpha = self.std_normal_pdf(self.alpha);
-        let phi_beta = self.std_normal_pdf(self.beta);
-        self.mu + self.sigma * (phi_alpha - phi_beta) / self.z_norm
+        self.mu + self.sigma * self.edges(0)
     }
 
     fn var(&self) -> f64 {
-        let phi_alpha = self.std_normal_pdf(self.alpha);
-        let phi_beta = self.std_normal_pdf(self.beta);
-        let z = self.z_norm;
-
-        let term1 = 1.0 + (self.alpha * phi_alpha - self.beta * phi_beta) / z;
-        let term2 = ((phi_alpha - phi_beta) / z).powi(2);
-
-        self.sigma * self.sigma * (term1 - term2)
+        self.sigma * self.sigma * (1.0 + self.edges(1) - self.edges(0).powi(2))
     }
 
     fn entropy(&self) -> f64 {
-        let phi_alpha = self.std_normal_pdf(self.alpha);
-        let phi_beta = self.std_normal_pdf(self.beta);
-        let z = self.z_norm;
-
-        // H = ln(σ * Z * √(2πe)) - (α*φ(α) - β*φ(β))/(2*Z)
-        let constant_term = (self.sigma * z * (2.0 * PI * std::f64::consts::E).sqrt()).ln();
-        let variance_term = (self.alpha * phi_alpha - self.beta * phi_beta) / (2.0 * z);
-
-        constant_term - variance_term
+        // H = ln(σ Z √(2πe)) + (α φ(α) - β φ(β)) / 2Z
+        (self.sigma * self.z_norm * (2.0 * PI * std::f64::consts::E).sqrt()).ln()
+            + self.edges(1) / 2.0
     }
 
     fn median(&self) -> f64 {
@@ -211,48 +196,34 @@ impl Distribution for TruncatedNormal {
     }
 
     fn skewness(&self) -> f64 {
-        let phi_a = self.std_normal_pdf(self.alpha);
-        let phi_b = self.std_normal_pdf(self.beta);
-        let z = self.z_norm;
-
-        // First three standardized moments about the mean of the truncated normal
-        // E'1 = (φ(α) - φ(β)) / Z
-        let m1 = (phi_a - phi_b) / z;
-        // E'2 = 1 + (α·φ(α) - β·φ(β)) / Z
-        let m2 = 1.0 + (self.alpha * phi_a - self.beta * phi_b) / z;
-        // Variance of standardized truncated normal
+        let [m1, m2, m3, _] = self.moments();
         let var = m2 - m1 * m1;
-
-        if var <= 0.0 {
-            return 0.0;
-        }
-
-        // E'3 = 2·E'1 + (α²·φ(α) - β²·φ(β)) / Z
-        let m3 = 2.0 * m1 + (self.alpha.powi(2) * phi_a - self.beta.powi(2) * phi_b) / z;
-        // Central third moment: μ3 = E'3 - 3·E'1·E'2 + 2·E'1³
-        let mu3 = m3 - 3.0 * m1 * m2 + 2.0 * m1.powi(3);
-        mu3 / var.powf(1.5)
+        (m3 - 3.0 * m1 * m2 + 2.0 * m1.powi(3)) / var.powf(1.5)
     }
 
     fn kurtosis(&self) -> f64 {
-        let phi_alpha = self.std_normal_pdf(self.alpha);
-        let phi_beta = self.std_normal_pdf(self.beta);
-        let z = self.z_norm;
+        let [m1, m2, m3, m4] = self.moments();
+        let var = m2 - m1 * m1;
+        (m4 - 4.0 * m1 * m3 + 6.0 * m1 * m1 * m2 - 3.0 * m1.powi(4)) / (var * var) - 3.0
+    }
+}
 
-        let xi = (self.alpha * phi_alpha - self.beta * phi_beta) / z;
-        let delta_sq = 1.0 + xi * (self.alpha - self.beta) - xi * xi;
+impl TruncatedNormal {
+    /// `(αᵏ φ(α) - βᵏ φ(β)) / Z`, where an infinite bound contributes nothing.
+    fn edges(&self, k: i32) -> f64 {
+        let edge = |x: f64| match self.std_normal_pdf(x) {
+            0.0 => 0.0,
+            density => x.powi(k) * density,
+        };
+        (edge(self.alpha) - edge(self.beta)) / self.z_norm
+    }
 
-        if delta_sq <= 0.0 {
-            0.0
-        } else {
-            let delta = delta_sq.sqrt();
-            let numerator = self.alpha.powi(4) * phi_alpha
-                - self.beta.powi(4) * phi_beta
-                - 4.0 * xi * (self.alpha.powi(3) * phi_alpha - self.beta.powi(3) * phi_beta)
-                + 6.0 * xi * xi * delta_sq
-                + 3.0 * xi.powi(4);
-            (numerator / (z * delta.powi(4))) - 3.0
-        }
+    /// The first four moments about 0 of the distribution scaled to μ = 0, σ = 1.
+    fn moments(&self) -> [f64; 4] {
+        let m1 = self.edges(0);
+        let m2 = 1.0 + self.edges(1);
+        let m3 = 2.0 * m1 + self.edges(2);
+        [m1, m2, m3, 3.0 * m2 + self.edges(3)]
     }
 }
 

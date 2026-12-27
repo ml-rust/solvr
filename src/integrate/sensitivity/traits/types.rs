@@ -29,11 +29,13 @@ pub enum CheckpointStrategy {
 pub struct SensitivityOptions {
     /// Number of checkpoints for forward pass (default: 10).
     ///
-    /// More checkpoints = less recomputation but more memory.
-    /// Fewer checkpoints = more recomputation but less memory.
+    /// Has no effect at present: every forward step is kept, so nothing is
+    /// recomputed and memory grows with the number of steps.
     pub n_checkpoints: usize,
 
     /// Strategy for checkpoint placement (default: Uniform).
+    ///
+    /// Has no effect at present, like `n_checkpoints`.
     pub checkpoint_strategy: CheckpointStrategy,
 
     /// Relative tolerance for adjoint integration (default: 1e-6).
@@ -58,7 +60,7 @@ impl Default for SensitivityOptions {
             checkpoint_strategy: CheckpointStrategy::Uniform,
             adjoint_rtol: 1e-6,
             adjoint_atol: 1e-8,
-            adjoint_method: ODEMethod::RK45,
+            adjoint_method: ODEMethod::LSODA,
             adjoint_max_steps: 10000,
         }
     }

@@ -8,18 +8,17 @@
 //! # Lifecycle
 //!
 //! ```text
-//! First call:    dense→CSR→CSC → COLAMD → Hopcroft-Karp (if needed)
-//!                → LuSymbolic → cache CSC pattern + gather indices
+//! First call:    dense→CSR→CSC → COLAMD → LuSymbolic → cache CSC pattern + gather indices
 //!                → LuWorkspace → numeric LU → solve
 //! Subsequent:    gather_2d(dense, cached_indices) → update_values(CSC)
 //!                → numeric LU with workspace reuse → solve
-//! Invalidate:    force full re-analysis on next call
+//! New nonzeros:  full re-analysis
 //! ```
 use crate::DType;
 
 #[cfg(feature = "sparse")]
 use numr::algorithm::sparse_linalg::{
-    ColamdOptions, LuFactors, LuOptions, LuSymbolic, LuWorkspace, colamd, hopcroft_karp,
+    ColamdOptions, LuFactors, LuOptions, LuSymbolic, LuWorkspace, colamd,
     sparse_lu_cpu_with_workspace_and_metrics, sparse_lu_solve_cpu,
 };
 #[cfg(feature = "sparse")]
@@ -64,10 +63,6 @@ use super::symbolic_analysis::compute_lu_symbolic;
 pub struct DirectSparseSolver<R: Runtime<DType = DType>> {
     /// Cached column permutation from COLAMD
     col_perm: Option<Vec<usize>>,
-    /// Cached row permutation from Hopcroft-Karp (only if diagonal has zeros) - CPU version
-    row_perm: Option<Vec<usize>>,
-    /// Row permutation as I64 tensor for on-device index_select
-    row_perm_tensor: Option<Tensor<R>>,
     /// Inverse column permutation as I64 tensor for on-device index_select
     inv_col_perm_tensor: Option<Tensor<R>>,
 
@@ -120,8 +115,6 @@ impl<R: Runtime<DType = DType>> DirectSparseSolver<R> {
     pub fn new(config: &DirectSolverConfig) -> Self {
         Self {
             col_perm: None,
-            row_perm: None,
-            row_perm_tensor: None,
             inv_col_perm_tensor: None,
             symbolic: None,
             factors: None,
@@ -164,23 +157,26 @@ impl<R: Runtime<DType = DType>> DirectSparseSolver<R> {
     where
         C: SparseOps<R> + IndexingOps<R> + numr::ops::TensorOps<R> + numr::ops::ScalarOps<R>,
     {
-        if self.symbolic.is_none() {
+        // The cached pattern holds only while it covers all of the matrix.
+        let values = match (&self.gather_row_indices, &self.gather_col_indices) {
+            (Some(rows), Some(columns)) => {
+                let values = client.gather_2d(m_dense, rows, columns)?;
+                let size = |t: &Tensor<R>, dims: &[usize]| -> Result<f64> {
+                    client.sum(&client.abs(t)?, dims, false)?.item()
+                };
+                let (all, kept) = (size(m_dense, &[0, 1])?, size(&values, &[0])?);
+                (all - kept <= 1e-13 * all).then_some(values)
+            }
+            _ => None,
+        };
+        if values.is_none() {
+            self.invalidate();
             // First call: full analysis + cache pattern + build gather indices + workspace
             let csr = dense_to_csr_full(client, m_dense)?;
             let csc = csr.to_csc()?;
             let n = csc.shape()[0];
             self.full_analysis(&csc, n)?;
-        } else {
-            // Subsequent calls: gather values at cached positions, update CSC in-place
-            let values = client.gather_2d(
-                m_dense,
-                self.gather_row_indices
-                    .as_ref()
-                    .expect("gather indices set after full_analysis"),
-                self.gather_col_indices
-                    .as_ref()
-                    .expect("gather indices set after full_analysis"),
-            )?;
+        } else if let Some(values) = values {
             self.cached_permuted_csc
                 .as_mut()
                 .expect("cached CSC set after full_analysis")
@@ -226,7 +222,7 @@ impl<R: Runtime<DType = DType>> DirectSparseSolver<R> {
         Ok(solution)
     }
 
-    /// Perform full symbolic analysis: COLAMD ordering + optional Hopcroft-Karp + etree.
+    /// Perform full symbolic analysis: COLAMD ordering + etree.
     ///
     /// Also caches the permuted CSC pattern, builds gather indices for subsequent
     /// `gather_2d` calls, allocates the LU workspace, and optionally computes
@@ -242,39 +238,13 @@ impl<R: Runtime<DType = DType>> DirectSparseSolver<R> {
         // Step 2: Permute columns
         let perm_csc = Self::permute_csc_columns(csc, &col_perm, n)?;
 
-        // Step 3: Check diagonal and optionally compute row permutation
-        let needs_row_perm = !perm_csc.has_full_diagonal();
-
-        if needs_row_perm {
-            let perm_col_ptrs: Vec<i64> = perm_csc.col_ptrs().to_vec();
-            let perm_row_indices: Vec<i64> = perm_csc.row_indices().to_vec();
-
-            // Hopcroft-Karp for row permutation to maximize diagonal nonzeros
-            let matching = hopcroft_karp(n, n, &perm_col_ptrs, &perm_row_indices)?;
-
-            // Convert matching to row permutation
-            let mut row_perm = vec![0usize; n];
-            for (col, &row) in matching.col_to_row.iter().enumerate() {
-                if row >= 0 && (row as usize) < n {
-                    row_perm[col] = row as usize;
-                } else {
-                    row_perm[col] = col; // unmatched, keep in place
-                }
-            }
-            self.row_perm = Some(row_perm);
-
-            // Compute symbolic on the column-permuted pattern
-            let symbolic = compute_lu_symbolic(n, &perm_col_ptrs, &perm_row_indices);
-            self.workspace = Some(LuWorkspace::new(n, &symbolic));
-            self.symbolic = Some(symbolic);
-        } else {
-            let perm_col_ptrs: Vec<i64> = perm_csc.col_ptrs().to_vec();
-            let perm_row_indices: Vec<i64> = perm_csc.row_indices().to_vec();
-
-            let symbolic = compute_lu_symbolic(n, &perm_col_ptrs, &perm_row_indices);
-            self.workspace = Some(LuWorkspace::new(n, &symbolic));
-            self.symbolic = Some(symbolic);
-        }
+        // Step 3: Symbolic analysis. The factorization pivots, so that zeros on
+        // the diagonal need no permutation of the rows.
+        let perm_col_ptrs: Vec<i64> = perm_csc.col_ptrs().to_vec();
+        let perm_row_indices: Vec<i64> = perm_csc.row_indices().to_vec();
+        let symbolic = compute_lu_symbolic(n, &perm_col_ptrs, &perm_row_indices);
+        self.workspace = Some(LuWorkspace::new(n, &symbolic));
+        self.symbolic = Some(symbolic);
 
         // Step 4: Optional equilibration — compute and cache scales (both CPU and tensor versions)
         let device = perm_csc.col_ptrs().device();
@@ -294,10 +264,6 @@ impl<R: Runtime<DType = DType>> DirectSparseSolver<R> {
         self.gather_col_indices = Some(gather_cols);
 
         // Step 6: Build tensor permutations for on-device solve_with_factors
-        if let Some(row_perm) = &self.row_perm {
-            let row_perm_i64: Vec<i64> = row_perm.iter().map(|&i| i as i64).collect();
-            self.row_perm_tensor = Some(Tensor::<R>::from_slice(&row_perm_i64, &[n], device)?);
-        }
         // Compute inverse column permutation: inv[col_perm[i]] = i
         let mut inv_col_perm = vec![0usize; n];
         for i in 0..n {
@@ -386,11 +352,10 @@ impl<R: Runtime<DType = DType>> DirectSparseSolver<R> {
     /// All permutations and scaling operations are performed on-device using tensor ops.
     ///
     /// For PA[:,perm] = LU, we solve A*x = b as:
-    /// 1. Permute b by row_perm (if any): b_perm = index_select(b, row_perm_tensor)
-    /// 2. If equilibrated: scale b_perm by row_scales: b_scaled = b_perm * row_scales_tensor
-    /// 3. Solve LU * z = b_perm (CPU operation via sparse_lu_solve_cpu)
-    /// 4. If equilibrated: scale z by col_scales: z_scaled = z * col_scales_tensor
-    /// 5. Inverse-permute z by col_perm: x = index_select(z, inv_col_perm_tensor)
+    /// 1. If equilibrated: scale b by row_scales: b_scaled = b * row_scales_tensor
+    /// 2. Solve LU * z = P * b_scaled (CPU operation via sparse_lu_solve_cpu)
+    /// 3. If equilibrated: scale z by col_scales: z_scaled = z * col_scales_tensor
+    /// 4. Inverse-permute z by col_perm: x = index_select(z, inv_col_perm_tensor)
     fn solve_with_factors<C>(
         &self,
         client: &C,
@@ -409,22 +374,15 @@ impl<R: Runtime<DType = DType>> DirectSparseSolver<R> {
             b.clone()
         };
 
-        // Apply row permutation to b if we have one (using on-device index_select)
-        let b_perm = if let Some(row_perm_tensor) = &self.row_perm_tensor {
-            client.index_select(&b_flat, 0, row_perm_tensor)?
-        } else {
-            b_flat
-        };
-
         // Apply equilibration row scaling to b (using on-device element-wise multiply)
         let b_scaled = if self.equilibrate {
             if let Some(row_scales_tensor) = &self.row_scales_tensor {
-                client.mul(&b_perm, row_scales_tensor)?
+                client.mul(&b_flat, row_scales_tensor)?
             } else {
-                b_perm
+                b_flat
             }
         } else {
-            b_perm
+            b_flat
         };
 
         // Forward/backward substitution with LU factors (CPU operation)
@@ -459,8 +417,6 @@ impl<R: Runtime<DType = DType>> DirectSparseSolver<R> {
     /// that might change structure).
     pub fn invalidate(&mut self) {
         self.col_perm = None;
-        self.row_perm = None;
-        self.row_perm_tensor = None;
         self.inv_col_perm_tensor = None;
         self.symbolic = None;
         self.factors = None;

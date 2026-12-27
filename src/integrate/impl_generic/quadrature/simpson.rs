@@ -100,21 +100,16 @@ fn create_simpson_weights(n: usize, intervals: usize) -> Vec<f64> {
             *w = if i % 2 == 1 { 4.0 } else { 2.0 };
         }
     } else {
-        // Odd intervals: Simpson's for n-1 points, then trapezoidal for last
-        // Combined weights to compute in single pass
-
-        // First apply Simpson weights for n-1 points (n-2 intervals, which is even)
+        // Odd intervals: Simpson for the first n-1 points, and for the last
+        // interval the parabola through the last three.
         weights[0] = 1.0;
         for (i, w) in weights.iter_mut().enumerate().take(n - 2).skip(1) {
             *w = if i % 2 == 1 { 4.0 } else { 2.0 };
         }
-        // Last point of Simpson's part
-        weights[n - 2] = if (n - 2) % 2 == 1 { 4.0 } else { 1.0 };
-
-        // Add trapezoidal contribution for last interval
-        // Trap: dx/2*(y[n-2] + y[n-1]) = dx/3 * (1.5*y[n-2] + 1.5*y[n-1])
-        weights[n - 2] += 1.5;
-        weights[n - 1] = 1.5;
+        weights[n - 2] = 1.0;
+        weights[n - 1] += 1.25;
+        weights[n - 2] += 2.0;
+        weights[n - 3] -= 0.25;
     }
 
     weights
@@ -152,135 +147,63 @@ where
         return client.sum(&scaled, &[last_dim], false);
     }
 
-    let intervals = n - 1;
-
-    if intervals.is_multiple_of(2) {
-        // Even intervals: pure Simpson's rule using tensor ops
-        simpson_even_intervals(client, y, x, n, last_dim, x_last_dim)
-    } else {
-        // Odd intervals: Simpson's for n-1 points, trapezoidal for last
-        simpson_odd_intervals(client, y, x, n, last_dim, x_last_dim)
+    // The parabola through each three points, over both of their intervals.
+    let pairs = (n - 1) / 2;
+    let pick = |from: i64| -> Result<[Tensor<R>; 2]> {
+        let at: Vec<i64> = (0..pairs as i64).map(|j| 2 * j + from).collect();
+        let at = Tensor::<R>::from_slice(&at, &[pairs], client.device())?;
+        Ok([
+            client.index_select(x, x_last_dim, &at)?,
+            client.index_select(y, last_dim, &at)?,
+        ])
+    };
+    let ([x0, y0], [x1, y1], [x2, y2]) = (pick(0)?, pick(1)?, pick(2)?);
+    let (h0, h1) = (client.sub(&x1, &x0)?, client.sub(&x2, &x1)?);
+    let sum = client.add(&h0, &h1)?;
+    // sum / 6 * ((2 - h1/h0) y0 + sum^2/(h0 h1) y1 + (2 - h0/h1) y2)
+    let outer = |a: &Tensor<R>, b: &Tensor<R>| -> Result<Tensor<R>> {
+        client.add_scalar(&client.neg(&client.div(a, b)?)?, 2.0)
+    };
+    let middle = client.div(&client.mul(&sum, &sum)?, &client.mul(&h0, &h1)?)?;
+    let total = client.add(
+        &client.add(
+            &client.mul(&outer(&h1, &h0)?, &y0)?,
+            &client.mul(&middle, &y1)?,
+        )?,
+        &client.mul(&outer(&h0, &h1)?, &y2)?,
+    )?;
+    let area = client.mul(&client.mul_scalar(&sum, 1.0 / 6.0)?, &total)?;
+    let area = client.sum(&area, &[last_dim], false)?;
+    if (n - 1).is_multiple_of(2) {
+        return Ok(area);
     }
-}
 
-/// Simpson's rule for even number of intervals using tensor operations.
-fn simpson_even_intervals<R, C>(
-    client: &C,
-    y: &Tensor<R>,
-    x: &Tensor<R>,
-    n: usize,
-    last_dim: usize,
-    x_last_dim: usize,
-) -> Result<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
-{
-    let num_pairs = (n - 1) / 2;
-
-    // Create index tensors for strided access
-    // For pair j: we need points at indices 2j, 2j+1, 2j+2
-    let start_indices: Vec<i64> = (0..num_pairs).map(|j| (2 * j) as i64).collect();
-    let mid_indices: Vec<i64> = (0..num_pairs).map(|j| (2 * j + 1) as i64).collect();
-    let end_indices: Vec<i64> = (0..num_pairs).map(|j| (2 * j + 2) as i64).collect();
-
-    let start_idx = Tensor::<R>::from_slice(&start_indices, &[num_pairs], client.device())?;
-    let mid_idx = Tensor::<R>::from_slice(&mid_indices, &[num_pairs], client.device())?;
-    let end_idx = Tensor::<R>::from_slice(&end_indices, &[num_pairs], client.device())?;
-
-    // Extract y values at strided positions
-    let y_start = client.index_select(y, last_dim, &start_idx)?;
-    let y_mid = client.index_select(y, last_dim, &mid_idx)?;
-    let y_end = client.index_select(y, last_dim, &end_idx)?;
-
-    // Extract x values at start and end of each pair
-    let x_start = client.index_select(x, x_last_dim, &start_idx)?;
-    let x_end = client.index_select(x, x_last_dim, &end_idx)?;
-
-    // h = (x_end - x_start) / 2
-    let x_diff = client.sub(&x_end, &x_start)?;
-    let h = client.mul_scalar(&x_diff, 0.5)?;
-
-    // Simpson's formula: h/3 * (y_start + 4*y_mid + y_end)
-    // = h/3 * y_start + 4*h/3 * y_mid + h/3 * y_end
-    let y_mid_scaled = client.mul_scalar(&y_mid, 4.0)?;
-    let y_sum = client.add(&y_start, &y_mid_scaled)?;
-    let y_total = client.add(&y_sum, &y_end)?;
-
-    // contrib = h/3 * y_total
-    let h_over_3 = client.mul_scalar(&h, 1.0 / 3.0)?;
-    let contrib = client.mul(&h_over_3, &y_total)?;
-
-    // Sum contributions along last dimension
-    client.sum(&contrib, &[last_dim], false)
-}
-
-/// Simpson's rule for odd number of intervals using tensor operations.
-fn simpson_odd_intervals<R, C>(
-    client: &C,
-    y: &Tensor<R>,
-    x: &Tensor<R>,
-    n: usize,
-    last_dim: usize,
-    x_last_dim: usize,
-) -> Result<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
-{
-    // Simpson's for first n-1 points (n-2 intervals, which is even)
-    // Then trapezoidal for last interval
-
-    // Simpson's part: points 0..n-1 (n-1 points, n-2 intervals)
-    let simpson_n = n - 1;
-    let num_pairs = (simpson_n - 1) / 2;
-
-    // Create index tensors for Simpson's part
-    let start_indices: Vec<i64> = (0..num_pairs).map(|j| (2 * j) as i64).collect();
-    let mid_indices: Vec<i64> = (0..num_pairs).map(|j| (2 * j + 1) as i64).collect();
-    let end_indices: Vec<i64> = (0..num_pairs).map(|j| (2 * j + 2) as i64).collect();
-
-    let start_idx = Tensor::<R>::from_slice(&start_indices, &[num_pairs], client.device())?;
-    let mid_idx = Tensor::<R>::from_slice(&mid_indices, &[num_pairs], client.device())?;
-    let end_idx = Tensor::<R>::from_slice(&end_indices, &[num_pairs], client.device())?;
-
-    // Extract y values for Simpson's part
-    let y_start = client.index_select(y, last_dim, &start_idx)?;
-    let y_mid = client.index_select(y, last_dim, &mid_idx)?;
-    let y_end = client.index_select(y, last_dim, &end_idx)?;
-
-    // Extract x values
-    let x_start = client.index_select(x, x_last_dim, &start_idx)?;
-    let x_end = client.index_select(x, x_last_dim, &end_idx)?;
-
-    // h = (x_end - x_start) / 2
-    let x_diff = client.sub(&x_end, &x_start)?;
-    let h = client.mul_scalar(&x_diff, 0.5)?;
-
-    // Simpson's formula: h/3 * (y_start + 4*y_mid + y_end)
-    let y_mid_scaled = client.mul_scalar(&y_mid, 4.0)?;
-    let y_sum = client.add(&y_start, &y_mid_scaled)?;
-    let y_total = client.add(&y_sum, &y_end)?;
-
-    let h_over_3 = client.mul_scalar(&h, 1.0 / 3.0)?;
-    let simpson_contrib = client.mul(&h_over_3, &y_total)?;
-    let simpson_integral = client.sum(&simpson_contrib, &[last_dim], false)?;
-
-    // Trapezoidal for last interval (n-2, n-1)
-    let last_x_left = x.narrow(x_last_dim as isize, n - 2, 1)?.contiguous()?;
-    let last_x_right = x.narrow(x_last_dim as isize, n - 1, 1)?.contiguous()?;
-    let last_dx = client.sub(&last_x_right, &last_x_left)?;
-
-    let last_y_left = y.narrow(last_dim as isize, n - 2, 1)?.contiguous()?;
-    let last_y_right = y.narrow(last_dim as isize, n - 1, 1)?.contiguous()?;
-    let last_y_sum = client.add(&last_y_left, &last_y_right)?;
-
-    let trap_area = client.mul(&last_dx, &last_y_sum)?;
-    let trap_scaled = client.mul_scalar(&trap_area, 0.5)?;
-    let trap_integral = client.sum(&trap_scaled, &[last_dim], false)?;
-
-    // Total = Simpson's + Trapezoidal
-    client.add(&simpson_integral, &trap_integral)
+    // One interval is left over: the parabola through the last three points.
+    let last = |t: &Tensor<R>, dim: usize, from_end: usize| {
+        t.narrow(dim as isize, n - from_end, 1)?.contiguous()
+    };
+    let h0 = client.sub(&last(x, x_last_dim, 2)?, &last(x, x_last_dim, 3)?)?;
+    let h1 = client.sub(&last(x, x_last_dim, 1)?, &last(x, x_last_dim, 2)?)?;
+    let sum = client.add(&h0, &h1)?;
+    let square = client.mul(&h1, &h1)?;
+    let cross = client.mul_scalar(&client.mul(&h0, &h1)?, 3.0)?;
+    let end = client.div(
+        &client.add(&client.mul_scalar(&square, 2.0)?, &cross)?,
+        &client.mul_scalar(&sum, 6.0)?,
+    )?;
+    let middle = client.div(&client.add(&square, &cross)?, &client.mul_scalar(&h0, 6.0)?)?;
+    let start = client.div(
+        &client.mul(&square, &h1)?,
+        &client.mul_scalar(&client.mul(&h0, &sum)?, 6.0)?,
+    )?;
+    let rest = client.sub(
+        &client.add(
+            &client.mul(&end, &last(y, last_dim, 1)?)?,
+            &client.mul(&middle, &last(y, last_dim, 2)?)?,
+        )?,
+        &client.mul(&start, &last(y, last_dim, 3)?)?,
+    )?;
+    client.add(&area, &client.sum(&rest, &[last_dim], false)?)
 }
 
 #[cfg(test)]

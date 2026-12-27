@@ -7,16 +7,15 @@ use numr::ops::{ScalarOps, TensorOps};
 use numr::runtime::{Runtime, RuntimeClient};
 use numr::tensor::Tensor;
 
+use crate::common::host_f64;
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::impl_generic::utils::{
-    SINGULAR_THRESHOLD, compute_cost as utils_compute_cost,
-    finite_difference_jacobian as utils_finite_difference_jacobian,
+    SINGULAR_THRESHOLD, compute_cost as utils_compute_cost, finite_difference_jacobian_bounded,
     tensor_norm as utils_tensor_norm,
 };
 use crate::optimize::least_squares::traits::LeastSquaresOptions;
 
 use super::TensorLeastSquaresResult;
-use super::leastsq::leastsq_impl;
 
 /// Bounded Levenberg-Marquardt algorithm for nonlinear least squares.
 ///
@@ -40,21 +39,23 @@ where
         });
     }
 
-    // If no bounds, use unbounded algorithm
-    if bounds.is_none() {
-        return leastsq_impl(client, f, x0, options);
-    }
-
-    let (lower, upper) = bounds.unwrap();
-
-    if lower.shape()[0] != n || upper.shape()[0] != n {
+    if let Some((lower, upper)) = bounds
+        && (lower.shape() != [n] || upper.shape() != [n])
+    {
         return Err(OptimizeError::InvalidInput {
             context: "least_squares: bounds dimension mismatch".to_string(),
         });
     }
+    let limits = match bounds {
+        Some((lower, upper)) => Some((host_f64(lower)?, host_f64(upper)?)),
+        None => None,
+    };
+    let project = |x: Tensor<R>| match bounds {
+        Some((lower, upper)) => project_onto_bounds(client, &x, lower, upper),
+        None => Ok(x),
+    };
 
-    // Project initial guess onto bounds using numr ops
-    let mut x = project_onto_bounds(client, x0, lower, upper)?;
+    let mut x = project(x0.clone())?;
 
     let mut fx = f(&x).map_err(|e| OptimizeError::NumericalError {
         message: format!("least_squares: initial evaluation - {}", e),
@@ -89,7 +90,17 @@ where
         }
 
         // Compute Jacobian using finite differences
-        let jacobian = finite_difference_jacobian(client, &f, &x, &fx, m, n, options.eps)?;
+        let jacobian = finite_difference_jacobian_bounded(
+            client,
+            &f,
+            &x,
+            &fx,
+            m,
+            n,
+            options.eps,
+            limits.as_ref().map(|l| l.0.as_slice()),
+            limits.as_ref().map(|l| l.1.as_slice()),
+        )?;
         nfev += n;
 
         // Compute J^T J using numr's transpose
@@ -103,9 +114,6 @@ where
             .map_err(|e| OptimizeError::NumericalError {
                 message: format!("least_squares: J^T J - {}", e),
             })?;
-
-        // Add lambda * diag(J^T J) damping
-        let jtj_damped = add_scaled_diagonal(client, &jtj, lambda, n)?;
 
         // Compute J^T f
         let fx_col = fx
@@ -123,6 +131,38 @@ where
             .map_err(|e| OptimizeError::NumericalError {
                 message: format!("least_squares: reshape jtf - {}", e),
             })?;
+
+        // A variable at a bound that the cost pushes outwards stays there, and
+        // the others are solved for without it.
+        let (jtj, jtf_vec) = match &limits {
+            Some((lower, upper)) => {
+                let at = host_f64(&x)?;
+                let free: Vec<f64> = host_f64(&jtf_vec)?
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &g)| {
+                        let held = (at[i] <= lower[i] && g > 0.0) || (at[i] >= upper[i] && g < 0.0);
+                        f64::from(!held)
+                    })
+                    .collect();
+                if free.contains(&0.0) {
+                    let free = Tensor::<R>::from_slice(&free, &[n], x.device())?;
+                    let both = client.matmul(&free.reshape(&[n, 1])?, &free.reshape(&[1, n])?)?;
+                    let held = client.add_scalar(&client.mul_scalar(&free, -1.0)?, 1.0)?;
+                    let held = LinearAlgebraAlgorithms::diagflat(client, &held)?;
+                    (
+                        client.add(&client.mul(&jtj, &both)?, &held)?,
+                        client.mul(&jtf_vec, &free)?,
+                    )
+                } else {
+                    (jtj, jtf_vec)
+                }
+            }
+            None => (jtj, jtf_vec),
+        };
+        let jtf = jtf_vec.reshape(&[n, 1])?;
+        // Add lambda * diag(J^T J) damping
+        let jtj_damped = add_scaled_diagonal(client, &jtj, lambda, n)?;
 
         // Check gradient norm for convergence
         let grad_norm = tensor_norm(client, &jtf_vec)?;
@@ -165,7 +205,7 @@ where
             .map_err(|e| OptimizeError::NumericalError {
                 message: format!("least_squares: update x - {}", e),
             })?;
-        let x_new = project_onto_bounds(client, &x_unbounded, lower, upper)?;
+        let x_new = project(x_unbounded)?;
 
         let fx_new = f(&x_new).map_err(|e| OptimizeError::NumericalError {
             message: format!("least_squares: evaluation - {}", e),
@@ -173,16 +213,10 @@ where
         nfev += 1;
 
         let cost_new = compute_cost(client, &fx_new)?;
+        // The step taken, after projection.
+        let dx_norm = tensor_norm(client, &client.sub(&x_new, &x)?)?;
 
         if cost_new < cost {
-            // Accept step - compute actual step taken (after projection)
-            let actual_dx = client
-                .sub(&x_new, &x)
-                .map_err(|e| OptimizeError::NumericalError {
-                    message: format!("least_squares: actual dx - {}", e),
-                })?;
-            let dx_norm = tensor_norm(client, &actual_dx)?;
-
             if dx_norm < options.x_tol {
                 return Ok(TensorLeastSquaresResult {
                     x: x_new,
@@ -199,7 +233,18 @@ where
             cost = cost_new;
             lambda *= lambda_down;
         } else {
-            // Reject step, increase damping
+            // Reject step, increase damping. When even a step this short does
+            // not help, rounding is all that is left.
+            if dx_norm <= options.x_tol * (options.x_tol + tensor_norm(client, &x)?) {
+                return Ok(TensorLeastSquaresResult {
+                    x,
+                    residuals: fx,
+                    cost,
+                    iterations: iter + 1,
+                    nfev,
+                    converged: true,
+                });
+            }
             lambda *= lambda_up;
         }
 
@@ -258,27 +303,6 @@ where
 {
     utils_tensor_norm(client, v).map_err(|e| OptimizeError::NumericalError {
         message: format!("tensor_norm: {}", e),
-    })
-}
-
-fn finite_difference_jacobian<R, C, F>(
-    client: &C,
-    f: &F,
-    x: &Tensor<R>,
-    fx: &Tensor<R>,
-    m: usize,
-    n: usize,
-    eps: f64,
-) -> OptimizeResult<Tensor<R>>
-where
-    R: Runtime<DType = DType>,
-    C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
-    F: Fn(&Tensor<R>) -> Result<Tensor<R>>,
-{
-    utils_finite_difference_jacobian(client, f, x, fx, m, n, eps).map_err(|e| {
-        OptimizeError::NumericalError {
-            message: format!("finite_difference_jacobian: {}", e),
-        }
     })
 }
 

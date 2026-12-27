@@ -32,6 +32,7 @@ pub trait DistanceTransformAlgorithms<R: Runtime<DType = DType>> {
     /// # Returns
     ///
     /// Distance tensor with same shape as input. Foreground pixels have distance 0.
+    /// Without any foreground every distance is infinite.
     fn distance_transform(
         &self,
         input: &Tensor<R>,

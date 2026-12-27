@@ -1,5 +1,6 @@
 //! BFGS quasi-Newton method for multivariate minimization.
 
+use crate::common::host_vec;
 use numr::dtype::DType;
 use numr::error::Result;
 use numr::ops::{ScalarOps, TensorOps};
@@ -9,8 +10,8 @@ use numr::tensor::Tensor;
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::minimize::MinimizeOptions;
 
-use super::helpers::{TensorMinimizeResult, backtracking_line_search_tensor};
-use super::utils::{SINGULAR_THRESHOLD, finite_difference_gradient, tensor_norm};
+use super::helpers::{TensorMinimizeResult, is_flat, step_downhill};
+use super::utils::{finite_difference_gradient, tensor_norm};
 
 /// BFGS quasi-Newton method for minimization using tensors.
 ///
@@ -90,9 +91,20 @@ where
                 })?;
 
         // Line search
-        let (x_new, fx_new, evals) =
-            backtracking_line_search_tensor(client, &f, &x, &p, fx, &grad)?;
-        nfev += evals;
+        let (step, restarted) = step_downhill(client, &f, &x, &p, fx, &grad, 0.9, options.eps)?;
+        nfev += step.nfev;
+        let Some((x_new, fx_new)) = step.found else {
+            return Ok(TensorMinimizeResult {
+                x,
+                fun: fx,
+                iterations: iter + 1,
+                nfev,
+                converged: is_flat(grad_norm, fx),
+            });
+        };
+        if restarted {
+            h_inv = create_identity_matrix::<R, C>(client, n, x0.dtype())?;
+        }
 
         // Compute step difference: s = x_new - x
         let s = client
@@ -136,7 +148,7 @@ where
         // Compute y.T @ s (inner product)
         let ys = tensor_inner_product(client, &y, &s)?;
 
-        if ys.abs() > SINGULAR_THRESHOLD {
+        if ys > 0.0 && (1.0 / ys).is_finite() {
             let rho = 1.0 / ys;
 
             // Reshape s and y to column vectors for outer products
@@ -191,7 +203,7 @@ where
                         }
                     })?;
                     // yt_h_y is [1,1], extract scalar
-                    let vals: Vec<f64> = yt_h_y.to_vec();
+                    let vals: Vec<f64> = host_vec(&yt_h_y)?;
                     vals[0]
                 };
 
@@ -316,6 +328,6 @@ where
         })?;
 
     // Extract scalar - this is the only device transfer (for convergence check)
-    let vals: Vec<f64> = result.to_vec();
+    let vals: Vec<f64> = host_vec(&result)?;
     Ok(vals[0])
 }

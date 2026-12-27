@@ -29,7 +29,14 @@ where
     C: ScalarOps<R> + CompareOps<R> + LinearAlgebraAlgorithms<R> + RuntimeClient<R>,
 {
     let device = client.device();
-    let n = x.shape()[0];
+    let n = point_count(x, "x")?;
+    if y.shape() != x.shape() {
+        return Err(InterpolateError::ShapeMismatch {
+            expected: n,
+            actual: y.numel(),
+            context: "make_interp_spline: x vs y".to_string(),
+        });
+    }
 
     if n < 2 {
         return Err(InterpolateError::InsufficientData {
@@ -46,9 +53,18 @@ where
     }
     if n <= degree {
         return Err(InterpolateError::InsufficientData {
-            required: degree + 1,
+            required: degree.saturating_add(1),
             actual: n,
             context: "make_interp_spline: need at least degree+1 points".to_string(),
+        });
+    }
+
+    if degree != 3 && !matches!(boundary, BSplineBoundary::NotAKnot) {
+        return Err(InterpolateError::InvalidParameter {
+            parameter: "boundary".to_string(),
+            message: format!(
+                "clamped and natural ends fix a spline of degree 3, not of degree {degree}"
+            ),
         });
     }
 
@@ -103,9 +119,8 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + CompareOps<R> + RuntimeClient<R>,
 {
-    let m = x_new.shape()[0];
-    let n_knots = spline.knots.shape()[0];
-    let n_coeffs = n_knots - spline.degree - 1;
+    let m = point_count(x_new, "x_new")?;
+    let n_coeffs = coefficient_count(spline)?;
 
     // Compute basis matrix [m, n_coeffs] on-device
     let basis = compute_basis_matrix(client, x_new, &spline.knots, spline.degree, n_coeffs)?;
@@ -133,8 +148,9 @@ where
     if order == 0 {
         return bspline_evaluate_impl(client, spline, x_new);
     }
+    coefficient_count(spline)?;
     if order > spline.degree {
-        let m = x_new.shape()[0];
+        let m = point_count(x_new, "x_new")?;
         let device = client.device();
         return Ok(Tensor::zeros(&[m], DType::F64, device)?);
     }
@@ -159,7 +175,7 @@ where
 {
     let device = client.device();
     let k = spline.degree;
-    let n_coeffs = spline.coefficients.shape()[0];
+    let n_coeffs = coefficient_count(spline)?;
     let n_knots = spline.knots.shape()[0];
 
     // Anti-derivative: C_i = sum_{j=0}^{i-1} c_j * (t_{j+k+1} - t_j) / (k+1)
@@ -193,6 +209,38 @@ where
     let val_b = vals.narrow(0, 0, 1)?.contiguous()?;
     let val_a = vals.narrow(0, 1, 1)?.contiguous()?;
     Ok(client.sub(&val_b, &val_a)?)
+}
+
+/// The length of a 1-D tensor of points.
+pub(crate) fn point_count<R: Runtime<DType = DType>>(
+    x: &Tensor<R>,
+    name: &str,
+) -> InterpolateResult<usize> {
+    match *x.shape() {
+        [n] => Ok(n),
+        _ => Err(InterpolateError::InvalidParameter {
+            parameter: name.to_string(),
+            message: format!("must be 1-D, got shape {:?}", x.shape()),
+        }),
+    }
+}
+
+/// The number of coefficients of `spline`, checked against its knots.
+fn coefficient_count<R: Runtime<DType = DType>>(spline: &BSpline<R>) -> InterpolateResult<usize> {
+    let knots = point_count(&spline.knots, "knots")?;
+    let coefficients = point_count(&spline.coefficients, "coefficients")?;
+    let expected = knots.saturating_sub(spline.degree.saturating_add(1));
+    if expected == 0 || coefficients != expected {
+        return Err(InterpolateError::ShapeMismatch {
+            expected,
+            actual: coefficients,
+            context: format!(
+                "a spline of degree {} on {knots} knots: coefficients",
+                spline.degree
+            ),
+        });
+    }
+    Ok(coefficients)
 }
 
 // ============ Core computation: batched basis matrix ============
@@ -239,30 +287,18 @@ where
     let lt_right = client.lt(&x_broad, &kr_broad)?;
     let in_span = client.mul(&ge_left, &lt_right)?;
 
-    // Handle right endpoint: x == knots[last] → set last valid span basis to 1
-    let right_span_idx = n_knots - degree - 2;
-    let idx = client.arange(0.0, n_basis_0 as f64, 1.0, DType::F64)?;
-    let target = Tensor::full_scalar(&[n_basis_0], DType::F64, right_span_idx as f64, device)?;
-    let right_col_mask = client.eq(&idx, &target)?; // [n_basis_0]
-
-    let last_knot = knots
-        .narrow(0, n_knots - 1, 1)?
-        .contiguous()?
-        .reshape(&[1])?;
-    let at_right = client.ge(x, &last_knot.broadcast_to(&[m])?.contiguous()?)?; // [m]
-
-    let right_correction = client.mul(
-        &at_right
-            .reshape(&[m, 1])?
-            .broadcast_to(&[m, n_basis_0])?
-            .contiguous()?,
-        &right_col_mask
-            .reshape(&[1, n_basis_0])?
-            .broadcast_to(&[m, n_basis_0])?
-            .contiguous()?,
+    // The first and last spans that are not empty also cover what lies beyond
+    // them, the right end included: the polynomial there goes on.
+    let first = knots.narrow(0, 0, 1)?.contiguous()?;
+    let last = knots.narrow(0, n_knots - 1, 1)?.contiguous()?;
+    let from_first = client.mul(
+        &client.le(&kl_broad, &first)?,
+        &client.gt(&kr_broad, &first)?,
     )?;
-
-    let mut basis = client.maximum(&in_span, &right_correction)?;
+    let to_last = client.mul(&client.lt(&kl_broad, &last)?, &client.ge(&kr_broad, &last)?)?;
+    let below = client.mul(&client.lt(&x_broad, &first)?, &from_first)?;
+    let above = client.mul(&client.ge(&x_broad, &last)?, &to_last)?;
+    let mut basis = client.maximum(&in_span, &client.maximum(&below, &above)?)?;
 
     // === Recurrence for degrees 1..k ===
     let eps_val = Tensor::full_scalar(&[1], DType::F64, 1e-300, device)?;
@@ -366,17 +402,17 @@ where
 
     let interior = match boundary {
         BSplineBoundary::NotAKnot => {
-            // Schoenberg-Whitney averaging: t_j = (x[j+1] + ... + x[j+k]) / k
+            // The knots are the points, or for an even degree the points halfway
+            // between them, less those next to each end.
             let n_interior = n.saturating_sub(k + 1);
             if n_interior == 0 {
                 None
+            } else if k % 2 == 1 {
+                Some(x.narrow(0, k.div_ceil(2), n_interior)?.contiguous()?)
             } else {
-                let mut knot_sum = x.narrow(0, 1, n_interior)?.contiguous()?;
-                for offset in 1..k {
-                    let shifted = x.narrow(0, 1 + offset, n_interior)?.contiguous()?;
-                    knot_sum = client.add(&knot_sum, &shifted)?;
-                }
-                Some(client.mul_scalar(&knot_sum, 1.0 / k as f64)?)
+                let left = x.narrow(0, k / 2, n_interior)?.contiguous()?;
+                let right = x.narrow(0, k / 2 + 1, n_interior)?.contiguous()?;
+                Some(client.mul_scalar(&client.add(&left, &right)?, 0.5)?)
             }
         }
         BSplineBoundary::Clamped { .. } | BSplineBoundary::Natural => {

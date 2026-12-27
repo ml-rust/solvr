@@ -12,6 +12,7 @@
 //! Each output y[n] depends on the previous output y[n-1]. This data dependency
 //! makes parallelization impossible - GPU acceleration provides ZERO benefit.
 
+use crate::common::host_vec;
 use crate::signal::filter::traits::system_response::{
     ImpulseResponse, StepResponse, SystemResponseAlgorithms,
 };
@@ -58,8 +59,8 @@ fn impulse_impl(
     }
 
     // Get filter coefficients (CPU memory - no transfer)
-    let b_data: Vec<f64> = tf.b.to_vec();
-    let a_data: Vec<f64> = tf.a.to_vec();
+    let b_data: Vec<f64> = host_vec(&tf.b)?;
+    let a_data: Vec<f64> = host_vec(&tf.a)?;
 
     let nb = b_data.len();
     let na = a_data.len();
@@ -113,8 +114,8 @@ fn step_impl(
     }
 
     // Get filter coefficients (CPU memory - no transfer)
-    let b_data: Vec<f64> = tf.b.to_vec();
-    let a_data: Vec<f64> = tf.a.to_vec();
+    let b_data: Vec<f64> = host_vec(&tf.b)?;
+    let a_data: Vec<f64> = host_vec(&tf.a)?;
 
     let nb = b_data.len();
     let na = a_data.len();

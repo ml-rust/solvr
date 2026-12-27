@@ -3,6 +3,7 @@
 //! Builds Chebyshev differentiation matrix D, solves (D^2 - diag(q))u = f
 //! as a dense linear system.
 use crate::DType;
+use crate::common::host_vec;
 
 use numr::ops::{LinalgOps, ScalarOps, TensorOps};
 use numr::runtime::{Runtime, RuntimeClient};
@@ -13,8 +14,12 @@ use crate::pde::types::SpectralResult;
 
 use super::boundary::extract_dirichlet_1d_bcs;
 use super::chebyshev::{chebyshev_diff_matrix, chebyshev_nodes};
+use super::time::grid_values;
 
 /// Solve -u'' + q(x)*u = f(x) on [-1,1] with Chebyshev collocation.
+///
+/// `f_rhs` and `q` hold values at the nodes `cos(j*pi/n)` for `j = 0..=n`, which
+/// run from 1 down to -1. `Left` is the end at -1.
 pub fn spectral_1d_impl<R, C>(
     client: &C,
     f_rhs: &Tensor<R>,
@@ -52,10 +57,10 @@ where
     let neg_d2 = client.mul_scalar(&d2, -1.0).map_err(PdeError::from)?;
 
     let system_matrix = if let Some(q_tensor) = q {
-        let q_data: Vec<f64> = q_tensor.to_vec();
+        let q_data = grid_values(q_tensor, &[np1], "q")?;
         let mut diag_q = vec![0.0; np1 * np1];
-        for i in 0..np1.min(q_data.len()) {
-            diag_q[i * np1 + i] = q_data[i];
+        for (i, q) in q_data.iter().enumerate() {
+            diag_q[i * np1 + i] = *q;
         }
         let diag_q_tensor = Tensor::<R>::from_slice(&diag_q, &[np1, np1], device)?;
         client
@@ -66,28 +71,25 @@ where
     };
 
     // RHS vector
-    let f_data: Vec<f64> = f_rhs.to_vec();
-    let mut rhs = vec![0.0; np1];
-    let copy_len = np1.min(f_data.len());
-    rhs[..copy_len].copy_from_slice(&f_data[..copy_len]);
+    let mut rhs = grid_values(f_rhs, &[np1], "f_rhs")?;
 
     // Apply boundary conditions
     let (bc_left, bc_right) = extract_dirichlet_1d_bcs(boundary, "spectral 1D")?;
 
     // Replace first and last rows of system matrix with identity rows
-    let mut sys_data: Vec<f64> = system_matrix.to_vec();
+    let mut sys_data: Vec<f64> = host_vec(&system_matrix)?;
 
-    // Row 0 (x=1, left in Chebyshev ordering): identity row
+    // Row 0 (x=1, the right end): identity row
     for (j, val) in sys_data.iter_mut().enumerate().take(np1) {
         *val = if j == 0 { 1.0 } else { 0.0 };
     }
-    rhs[0] = bc_left;
+    rhs[0] = bc_right;
 
-    // Row N (x=-1, right in Chebyshev ordering): identity row
+    // Row N (x=-1, the left end): identity row
     for j in 0..np1 {
         sys_data[n * np1 + j] = if j == n { 1.0 } else { 0.0 };
     }
-    rhs[n] = bc_right;
+    rhs[n] = bc_left;
 
     // Solve dense system
     let a_tensor = Tensor::<R>::from_slice(&sys_data, &[np1, np1], device)?;

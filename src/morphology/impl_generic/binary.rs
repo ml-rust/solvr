@@ -3,6 +3,7 @@
 //! Binary erosion = minimum filter on binary input, then threshold.
 //! Binary dilation = maximum filter on binary input, then threshold.
 use crate::DType;
+use crate::common::host_vec;
 
 use crate::morphology::traits::binary::StructuringElement;
 use crate::signal::traits::nd_filters::{BoundaryMode, NdFilterAlgorithms};
@@ -177,7 +178,7 @@ where
         let diff = client.sub(&new_marker, &marker)?;
         let diff_abs = client.abs(&diff)?;
         let diff_sum = client.sum(&diff_abs, &[], false)?;
-        let diff_val: Vec<f64> = diff_sum.to_vec();
+        let diff_val: Vec<f64> = host_vec(&diff_sum)?;
         marker = new_marker;
 
         if diff_val[0] < 1e-10 {

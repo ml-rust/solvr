@@ -39,8 +39,9 @@ mod tests {
 
         let result = client.solve_socp(&c, &[], &SocpOptions::default()).unwrap();
 
-        assert!(result.converged);
-        assert!(result.fun.abs() < 1e-6);
+        // Nothing stops the cost from falling.
+        assert!(!result.converged);
+        assert_eq!(result.fun, f64::NEG_INFINITY);
     }
 
     #[test]
@@ -61,6 +62,6 @@ mod tests {
             .unwrap();
 
         assert!(result.iterations > 0);
-        assert!(result.fun < 10.0); // Objective should be bounded
+        assert!(result.converged && result.fun.abs() < 1e-6, "{result:?}");
     }
 }

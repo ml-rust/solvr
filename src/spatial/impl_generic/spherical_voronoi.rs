@@ -2,6 +2,7 @@
 //!
 //! Algorithm: 3D convex hull → dual → circumcenters projected to sphere.
 use crate::DType;
+use crate::common::host_vec;
 
 use crate::spatial::impl_generic::convex_hull::convex_hull_impl;
 use crate::spatial::traits::spherical_voronoi::SphericalVoronoi;
@@ -68,12 +69,12 @@ where
     let hull = convex_hull_impl(client, points)?;
 
     // Hull simplices are triangular faces [n_faces, 3] with vertex indices
-    let simplices_data: Vec<i64> = hull.simplices.to_vec();
+    let simplices_data: Vec<i64> = host_vec(&hull.simplices)?;
     let n_faces = hull.simplices.shape()[0];
 
     // Get all point coordinates (API boundary transfer)
-    let points_data: Vec<f64> = points.to_vec();
-    let center_data: Vec<f64> = center_tensor.to_vec();
+    let points_data: Vec<f64> = host_vec(points)?;
+    let center_data: Vec<f64> = host_vec(&center_tensor)?;
 
     // For each face, compute circumcenter projected onto sphere
     let mut vertices: Vec<f64> = Vec::with_capacity(n_faces * 3);
@@ -150,11 +151,11 @@ where
     let n = sv.points.shape()[0];
     let device = sv.points.device();
 
-    let points_data: Vec<f64> = sv.points.to_vec();
-    let vertices_data: Vec<f64> = sv.vertices.to_vec();
-    let indices_data: Vec<i64> = sv.regions_indices.to_vec();
-    let indptr_data: Vec<i64> = sv.regions_indptr.to_vec();
-    let center_data: Vec<f64> = sv.center.to_vec();
+    let points_data: Vec<f64> = host_vec(&sv.points)?;
+    let vertices_data: Vec<f64> = host_vec(&sv.vertices)?;
+    let indices_data: Vec<i64> = host_vec(&sv.regions_indices)?;
+    let indptr_data: Vec<i64> = host_vec(&sv.regions_indptr)?;
+    let center_data: Vec<f64> = host_vec(&sv.center)?;
 
     let mut new_indices: Vec<i64> = Vec::with_capacity(indices_data.len());
     let mut new_indptr: Vec<i64> = vec![0];
@@ -254,10 +255,10 @@ where
     let n = sv.points.shape()[0];
     let device = sv.points.device();
 
-    let vertices_data: Vec<f64> = sv.vertices.to_vec();
-    let indices_data: Vec<i64> = sv.regions_indices.to_vec();
-    let indptr_data: Vec<i64> = sv.regions_indptr.to_vec();
-    let center_data: Vec<f64> = sv.center.to_vec();
+    let vertices_data: Vec<f64> = host_vec(&sv.vertices)?;
+    let indices_data: Vec<i64> = host_vec(&sv.regions_indices)?;
+    let indptr_data: Vec<i64> = host_vec(&sv.regions_indptr)?;
+    let center_data: Vec<f64> = host_vec(&sv.center)?;
     let r = sv.radius;
 
     let mut areas: Vec<f64> = Vec::with_capacity(n);

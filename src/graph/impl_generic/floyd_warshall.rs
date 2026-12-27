@@ -3,6 +3,7 @@
 //! GPU-parallel via tensor operations. Builds dense distance matrix, then iterates
 //! using broadcasting and element-wise minimum.
 use crate::DType;
+use crate::common::host_vec;
 
 use numr::error::Result;
 use numr::ops::{BinaryOps, CompareOps, ConditionalOps};
@@ -12,7 +13,7 @@ use numr::tensor::Tensor;
 
 use crate::graph::traits::types::{AllPairsResult, GraphData};
 
-use super::helpers::extract_csr_arrays;
+use super::helpers::{extract_csr_arrays, negative_cycle};
 
 /// Floyd-Warshall all-pairs shortest paths.
 ///
@@ -47,8 +48,11 @@ where
         for idx in start..end {
             let j = col_indices[idx] as usize;
             let weight = values[idx];
-            distances[i * n + j] = weight;
-            predecessors[i * n + j] = i as i64;
+            // The lightest of several edges counts, and a loop never helps.
+            if weight < distances[i * n + j] {
+                distances[i * n + j] = weight;
+                predecessors[i * n + j] = i as i64;
+            }
         }
     }
 
@@ -83,8 +87,12 @@ where
     }
 
     // Flatten results back if needed
-    let dist_vec: Vec<f64> = d.to_vec();
-    let pred_vec: Vec<i64> = pred.to_vec();
+    let dist_vec: Vec<f64> = host_vec(&d)?;
+    let pred_vec: Vec<i64> = host_vec(&pred)?;
+
+    if (0..n).any(|i| dist_vec[i * n + i] < 0.0) {
+        return Err(negative_cycle("floyd_warshall"));
+    }
 
     let distances_tensor = Tensor::<R>::from_slice(&dist_vec, &[n, n], &device)?;
     let predecessors_tensor = Tensor::<R>::from_slice(&pred_vec, &[n, n], &device)?;
