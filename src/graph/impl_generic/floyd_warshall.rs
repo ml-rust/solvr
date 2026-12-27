@@ -86,19 +86,16 @@ where
         pred = client.where_cond(&mask, &pred_kj, &pred)?;
     }
 
-    // Flatten results back if needed
-    let dist_vec: Vec<f64> = host_vec(&d)?;
-    let pred_vec: Vec<i64> = host_vec(&pred)?;
-
-    if (0..n).any(|i| dist_vec[i * n + i] < 0.0) {
-        return Err(negative_cycle("floyd_warshall"));
+    // Check only the diagonal for negative cycles without copying the full matrices.
+    for i in 0..n {
+        let diag = d.narrow(0, i, 1)?.narrow(1, i, 1)?.contiguous()?;
+        if host_vec::<f64, _>(&diag)?[0] < 0.0 {
+            return Err(negative_cycle("floyd_warshall"));
+        }
     }
 
-    let distances_tensor = Tensor::<R>::from_slice(&dist_vec, &[n, n], &device)?;
-    let predecessors_tensor = Tensor::<R>::from_slice(&pred_vec, &[n, n], &device)?;
-
     Ok(AllPairsResult {
-        distances: distances_tensor,
-        predecessors: predecessors_tensor,
+        distances: d,
+        predecessors: pred,
     })
 }

@@ -3,7 +3,6 @@
 //! Uses vectorized operations for batch evaluation on device.
 use crate::DType;
 
-use crate::common::host_vec;
 use crate::interpolate::error::InterpolateResult;
 use crate::interpolate::traits::interpnd::{ExtrapolateMode, InterpNdMethod};
 use numr::error::Result;
@@ -137,7 +136,7 @@ where
     };
     if let (ExtrapolateMode::Error, Some(outside)) = (extrapolate, &outside)
         && n_points > 0
-        && host_vec::<f64, R>(outside)?.iter().any(|&o| o > 0.0)
+        && client.sum(outside, &[0], false)?.item::<f64>()? > 0.0
     {
         return Err(
             crate::interpolate::error::InterpolateError::InvalidParameter {

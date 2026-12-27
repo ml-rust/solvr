@@ -153,7 +153,7 @@ where
         let dy = LinearAlgebraAlgorithms::solve(client, &schur, &rhs)
             .ok()
             .filter(|dy| {
-                host_f64(dy).is_ok_and(|v| v.iter().all(|v| v.is_finite()))
+                size(dy).is_ok_and(|s| s.is_finite())
                     && client
                         .matmul(&schur, dy)
                         .and_then(|r| client.sub(&r, &rhs))

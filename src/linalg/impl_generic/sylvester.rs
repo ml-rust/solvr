@@ -12,7 +12,7 @@
 //! Prefer `CpuRuntime` for this solver — GPU transfers add overhead with
 //! no computational benefit for inherently sequential back-substitution.
 
-use crate::common::host_vec;
+use crate::common::{host_f64, tensor_of};
 use numr::algorithm::linalg::LinearAlgebraAlgorithms;
 use numr::dtype::DType;
 use numr::error::{Error, Result};
@@ -95,9 +95,9 @@ where
     //
     // We extract to CPU for this sequential column solve since it's inherently
     // serial and n is typically small for control problems.
-    let ta_data = host_vec::<f64, _>(ta)?;
-    let tb_data = host_vec::<f64, _>(tb)?;
-    let f_data = host_vec::<f64, _>(&f)?;
+    let ta_data = host_f64(ta)?;
+    let tb_data = host_f64(tb)?;
+    let f_data = host_f64(&f)?;
     let mut y_data = vec![0.0f64; na * mb];
 
     let mut j = 0;
@@ -126,7 +126,7 @@ where
 
     // Step 4: X = U Y V^T
     let device = a.device();
-    let y = Tensor::from_slice(&y_data, &[na, mb], device)?;
+    let y = tensor_of(&y_data, &[na, mb], dtype, device)?;
     let vt = v.transpose(0, 1)?;
     client.matmul(&client.matmul(u, &y)?, &vt)
 }

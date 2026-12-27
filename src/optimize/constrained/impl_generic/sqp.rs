@@ -59,6 +59,8 @@ struct Problem<'a, R: Runtime<DType = DType>, C, F> {
     constraints: &'a [Constraint<'a, R>],
     lower: Option<Vec<f64>>,
     upper: Option<Vec<f64>>,
+    lower_t: Option<Tensor<R>>,
+    upper_t: Option<Tensor<R>>,
     eps: f64,
     nfev: Cell<usize>,
 }
@@ -88,25 +90,35 @@ where
         });
     }
     let read = |b: &Option<Tensor<R>>| b.as_ref().map(host_f64).transpose();
-    let problem = Problem {
-        name,
-        client,
-        f,
-        constraints,
-        lower: read(&bounds.lower)?,
-        upper: read(&bounds.upper)?,
-        eps: options.eps,
-        nfev: Cell::new(0),
-    };
-    for b in [&problem.lower, &problem.upper].into_iter().flatten() {
+    let lower = read(&bounds.lower)?;
+    let upper = read(&bounds.upper)?;
+    for b in [&lower, &upper].into_iter().flatten() {
         if b.len() != n {
             return Err(OptimizeError::InvalidInput {
                 context: format!("{name}: {} bounds for {n} variables", b.len()),
             });
         }
     }
+    let to_f64 = |v: &Option<Vec<f64>>| {
+        v.as_deref()
+            .map(|s| Tensor::<R>::from_slice(s, &[n], client.device()))
+            .transpose()
+    };
+    let problem = Problem {
+        name,
+        client,
+        f,
+        constraints,
+        lower_t: to_f64(&lower)?,
+        upper_t: to_f64(&upper)?,
+        lower,
+        upper,
+        eps: options.eps,
+        nfev: Cell::new(0),
+    };
 
-    let start = problem.clamp(&host_f64(x0)?)?;
+    let x0_f64 = Tensor::<R>::from_slice(&host_f64(x0)?, &[n], client.device())?;
+    let start = problem.clamp_tensor(&x0_f64)?;
     let fx = (problem.f)(&start)?;
     problem.nfev.set(1);
     if !fx.is_finite() {
@@ -145,7 +157,7 @@ where
         let d = &step.d;
         let slope = tensor_dot(client, &here.grad, d)?;
         let bend = tensor_dot(client, d, &problem.times(&hess, d)?)?;
-        let d_size = host_f64(d)?.iter().fold(0.0f64, |m, d| m.max(d.abs()));
+        let d_size = client.max(&client.abs(d)?, &[0], false)?.item::<f64>()?;
 
         // What the objective can still gain, and the price of the violations.
         let mut weight = 0.0f64;
@@ -155,10 +167,12 @@ where
             (&step.lambda_ineq, &here.values.ineq),
         ] {
             if let (Some(l), Some(c)) = (l, c) {
-                for (l, c) in host_f64(l)?.iter().zip(host_f64(c)?) {
-                    weight = weight.max(l.abs());
-                    change += (l * c).abs();
-                }
+                let l_max = client.max(&client.abs(l)?, &[0], false)?.item::<f64>()?;
+                let lc_sum = client
+                    .sum(&client.abs(&client.mul(l, c)?)?, &[0], false)?
+                    .item::<f64>()?;
+                weight = weight.max(l_max);
+                change += lc_sum;
             }
         }
         let feasible = here.values.worst < options.constraint_tol;
@@ -277,15 +291,15 @@ where
         Ok(product.reshape(&[a.shape()[0]])?)
     }
 
-    fn clamp(&self, x: &[f64]) -> OptimizeResult<Tensor<R>> {
-        let mut x = x.to_vec();
-        if let Some(lower) = &self.lower {
-            x.iter_mut().zip(lower).for_each(|(x, l)| *x = x.max(*l));
+    fn clamp_tensor(&self, x: &Tensor<R>) -> OptimizeResult<Tensor<R>> {
+        let mut x = x.clone();
+        if let Some(lower) = &self.lower_t {
+            x = self.client.maximum(&x, lower)?;
         }
-        if let Some(upper) = &self.upper {
-            x.iter_mut().zip(upper).for_each(|(x, u)| *x = x.min(*u));
+        if let Some(upper) = &self.upper_t {
+            x = self.client.minimum(&x, upper)?;
         }
-        Ok(Tensor::from_slice(&x, &[x.len()], self.client.device())?)
+        Ok(x)
     }
 
     /// `x + alpha * d` inside the bounds, `None` where a value is not finite.
@@ -297,7 +311,7 @@ where
         alpha: f64,
     ) -> OptimizeResult<Option<(Tensor<R>, f64, Values<R>)>> {
         let x = self.client.add(x, &self.client.mul_scalar(d, alpha)?)?;
-        let x = self.clamp(&host_f64(&x)?)?;
+        let x = self.clamp_tensor(&x)?;
         self.count(1);
         let fx = match (self.f)(&x) {
             Ok(fx) if fx.is_finite() => fx,
@@ -369,7 +383,12 @@ where
             upper,
         )?;
         self.count(n);
-        if host_f64(&grad)?.iter().any(|g| !g.is_finite()) {
+        if !self
+            .client
+            .sum(&self.client.abs(&grad)?, &[0], false)?
+            .item::<f64>()?
+            .is_finite()
+        {
             return Err(OptimizeError::NumericalError {
                 message: format!("{}: the gradient is not finite", self.name),
             });
