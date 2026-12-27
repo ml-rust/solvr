@@ -22,7 +22,7 @@ pub struct SphericalVoronoi<R: Runtime<DType = DType>> {
     pub radius: f64,
 
     /// Voronoi vertices on the sphere surface `[n_vertices, 3]`.
-    /// These are circumcenters of hull faces, projected onto the sphere.
+    /// One for each hull face, where its outward normal meets the sphere.
     pub vertices: Tensor<R>,
 
     /// Region vertex indices in CSR format.

@@ -2,7 +2,7 @@
 //!
 //! Kabsch algorithm for finding optimal rotation between point sets.
 use crate::DType;
-use crate::common::host_vec;
+use crate::common::{host_f64, tensor_of};
 
 use crate::spatial::impl_generic::rotation::rotation_from_matrix_impl;
 use crate::spatial::traits::procrustes::ProcrustesResult;
@@ -34,7 +34,6 @@ where
     validate_points_2d(target.shape(), "procrustes")?;
     validate_matching_dims(source.shape(), target.shape(), "procrustes")?;
 
-    let _n = source.shape()[0];
     let d = source.shape()[1];
 
     if source.shape() != target.shape() {
@@ -49,7 +48,6 @@ where
     }
 
     let device = source.device();
-    let _dtype = source.dtype();
 
     // 1. Center both point sets
     let source_mean = client.mean(source, &[0], true)?;
@@ -75,19 +73,18 @@ where
 
     // 5. Handle reflection if needed
     let det = LinearAlgebraAlgorithms::det(client, &r)?;
-    let det_val: Vec<f64> = host_vec(&det)?;
+    let det_val: Vec<f64> = host_f64(&det)?;
 
+    let mut smallest_sign = 1.0;
     if det_val[0] < 0.0 && !reflection {
-        // Flip sign of last column of V
-        let v_data: Vec<f64> = host_vec(&v)?;
-        let mut v_corrected = v_data.clone();
-
-        // Flip last column
+        // Flip the direction that costs the least, the last column of V
+        let mut v_data: Vec<f64> = host_f64(&v)?;
         for i in 0..d {
-            v_corrected[i * d + (d - 1)] = -v_corrected[i * d + (d - 1)];
+            v_data[i * d + (d - 1)] *= -1.0;
         }
+        smallest_sign = -1.0;
 
-        let v_new = Tensor::<R>::from_slice(&v_corrected, &[d, d], device)?;
+        let v_new = tensor_of(&v_data, &[d, d], source.dtype(), device)?;
         r = client.matmul(&v_new, &ut)?;
     }
 
@@ -96,13 +93,14 @@ where
 
     // 6. Compute scale if requested
     let scale = if scaling {
-        // scale = trace(S) / ||source_centered||^2
-        let s_data: Vec<f64> = host_vec(&s)?;
-        let trace_s: f64 = s_data.iter().sum();
+        // scale = trace(S) / ||source_centered||^2, the smallest singular value
+        // counting against it when its direction was flipped
+        let s_data: Vec<f64> = host_f64(&s)?;
+        let trace_s: f64 = s_data[..d - 1].iter().sum::<f64>() + smallest_sign * s_data[d - 1];
 
         let source_sq = client.mul(&source_centered, &source_centered)?;
         let source_norm_sq = client.sum(&source_sq, &[0, 1], false)?;
-        let source_norm_sq_val: Vec<f64> = host_vec(&source_norm_sq)?;
+        let source_norm_sq_val: Vec<f64> = host_f64(&source_norm_sq)?;
 
         trace_s / source_norm_sq_val[0]
     } else {
@@ -128,7 +126,7 @@ where
     let diff = client.sub(&transformed, target)?;
     let diff_sq = client.mul(&diff, &diff)?;
     let disparity_tensor = client.sum(&diff_sq, &[0, 1], false)?;
-    let disparity_val: Vec<f64> = host_vec(&disparity_tensor)?;
+    let disparity_val: Vec<f64> = host_f64(&disparity_tensor)?;
     let disparity = disparity_val[0];
 
     Ok(ProcrustesResult {
@@ -165,20 +163,16 @@ where
     let at = a.transpose(0, 1)?;
     let m = client.matmul(&at, b)?;
     let svd = client.svd_decompose(&m)?;
-    let u = svd.u;
-    let vt = svd.vt;
 
-    // R = V @ U.T
-    let v = vt.transpose(0, 1)?;
-    let ut = u.transpose(0, 1)?;
-    let r = client.matmul(&v, &ut)?;
+    // R = U @ Vt
+    let r = client.matmul(&svd.u, &svd.vt)?;
 
     // Compute residual ||A @ R - B||_F
     let ar = client.matmul(a, &r)?;
     let diff = client.sub(&ar, b)?;
     let diff_sq = client.mul(&diff, &diff)?;
     let residual_tensor = client.sum(&diff_sq, &[0, 1], false)?;
-    let residual_val: Vec<f64> = host_vec(&residual_tensor)?;
+    let residual_val: Vec<f64> = host_f64(&residual_tensor)?;
     let residual = residual_val[0].sqrt();
 
     Ok((r, residual))

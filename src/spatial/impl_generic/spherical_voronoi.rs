@@ -1,6 +1,6 @@
 //! Generic spherical Voronoi diagram implementation.
 //!
-//! Algorithm: 3D convex hull → dual → circumcenters projected to sphere.
+//! Algorithm: 3D convex hull → outward unit normals of its faces.
 use crate::DType;
 use crate::common::host_vec;
 
@@ -76,7 +76,11 @@ where
     let points_data: Vec<f64> = host_vec(points)?;
     let center_data: Vec<f64> = host_vec(&center_tensor)?;
 
-    // For each face, compute circumcenter projected onto sphere
+    // A point inside the hull, which tells the outside of each face
+    let inside: [f64; 3] =
+        std::array::from_fn(|k| points_data.iter().skip(k).step_by(3).sum::<f64>() / n as f64);
+
+    // For each face, the point of the sphere nearest to its corners
     let mut vertices: Vec<f64> = Vec::with_capacity(n_faces * 3);
     // Map: point_index -> list of voronoi vertex indices
     let mut point_to_verts: HashMap<i64, Vec<usize>> = HashMap::new();
@@ -86,12 +90,17 @@ where
         let i1 = simplices_data[f * 3 + 1] as usize;
         let i2 = simplices_data[f * 3 + 2] as usize;
 
-        let (vx, vy, vz) = circumcenter_3d(&points_data, i0, i1, i2, &center_data, radius);
+        let corner = |i: usize| {
+            [
+                points_data[i * 3],
+                points_data[i * 3 + 1],
+                points_data[i * 3 + 2],
+            ]
+        };
+        let normal = outward_normal(corner(i0), corner(i1), corner(i2), inside);
 
         let vert_idx = f;
-        vertices.push(vx);
-        vertices.push(vy);
-        vertices.push(vz);
+        vertices.extend((0..3).map(|k| center_data[k] + radius * normal[k]));
 
         // Each face contributes this vertex to the regions of its 3 generator points
         for &pi in &[
@@ -245,7 +254,7 @@ where
 
 /// Compute region areas on the sphere using spherical excess formula.
 pub fn spherical_voronoi_region_areas_impl<R, C>(
-    _client: &C,
+    client: &C,
     sv: &SphericalVoronoi<R>,
 ) -> Result<Tensor<R>>
 where
@@ -254,6 +263,10 @@ where
 {
     let n = sv.points.shape()[0];
     let device = sv.points.device();
+    // The triangles below need neighboring corners.
+    let sv = &spherical_voronoi_sort_regions_impl(client, sv)?;
+
+    let points_data: Vec<f64> = host_vec(&sv.points)?;
 
     let vertices_data: Vec<f64> = host_vec(&sv.vertices)?;
     let indices_data: Vec<i64> = host_vec(&sv.regions_indices)?;
@@ -283,29 +296,16 @@ where
             continue;
         }
 
-        // Spherical polygon area via spherical excess:
-        // For a spherical polygon with vertices v0..v_{n-1}, decompose into
-        // spherical triangles from v0, and sum their spherical excesses.
-        let mut total_excess = 0.0;
-        let v0 = &region_verts[0];
-
-        for j in 1..nv - 1 {
-            let v1 = &region_verts[j];
-            let v2 = &region_verts[j + 1];
-
-            // Get unit vectors from center to each vertex
-            let a = unit_from_center(&vertices_data, *v0, &center_data);
-            let b = unit_from_center(&vertices_data, *v1, &center_data);
-            let c = unit_from_center(&vertices_data, *v2, &center_data);
-
-            // Spherical excess = sum of angles - π
-            let angle_a = spherical_angle(a, b, c);
-            let angle_b = spherical_angle(b, c, a);
-            let angle_c = spherical_angle(c, a, b);
-
-            let excess = angle_a + angle_b + angle_c - std::f64::consts::PI;
-            total_excess += excess.abs();
-        }
+        // The region is convex around its generator, so the triangles from there
+        // to each pair of neighboring corners fill it without overlap.
+        let apex = unit_from_center(&points_data, i, &center_data);
+        let corners: Vec<[f64; 3]> = region_verts
+            .iter()
+            .map(|&v| unit_from_center(&vertices_data, v, &center_data))
+            .collect();
+        let total_excess: f64 = (0..nv)
+            .map(|j| spherical_excess(apex, corners[j], corners[(j + 1) % nv]))
+            .sum();
 
         areas.push(total_excess * r * r);
     }
@@ -313,109 +313,51 @@ where
     Tensor::<R>::from_slice(&areas, &[n], device)
 }
 
-/// Compute circumcenter of a triangle in 3D, projected onto sphere.
-fn circumcenter_3d(
-    points: &[f64],
-    i0: usize,
-    i1: usize,
-    i2: usize,
-    center: &[f64],
-    radius: f64,
-) -> (f64, f64, f64) {
-    let ax = points[i0 * 3] - center[0];
-    let ay = points[i0 * 3 + 1] - center[1];
-    let az = points[i0 * 3 + 2] - center[2];
-    let bx = points[i1 * 3] - center[0];
-    let by = points[i1 * 3 + 1] - center[1];
-    let bz = points[i1 * 3 + 2] - center[2];
-    let cx = points[i2 * 3] - center[0];
-    let cy = points[i2 * 3 + 1] - center[1];
-    let cz = points[i2 * 3 + 2] - center[2];
+/// The unit normal of the triangle `a`, `b`, `c` that points away from `inside`.
+///
+/// The sphere's point there is as far from all three corners, and nearer to them
+/// than to any other point of the hull.
+fn outward_normal(a: [f64; 3], b: [f64; 3], c: [f64; 3], inside: [f64; 3]) -> [f64; 3] {
+    let sub = |p: [f64; 3], q: [f64; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let normal = cross(sub(b, a), sub(c, a));
+    let len = dot(normal, normal).sqrt();
+    let sign = if dot(normal, sub(a, inside)) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    normal.map(|v| sign * v / len)
+}
 
-    // Circumcenter of triangle in 3D: find point equidistant from all three
-    // Using the formula: circumcenter = a + s*(b-a) + t*(c-a)
-    // where s,t solve the system from |p-a|²=|p-b|²=|p-c|²
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
 
-    let abx = bx - ax;
-    let aby = by - ay;
-    let abz = bz - az;
-    let acx = cx - ax;
-    let acy = cy - ay;
-    let acz = cz - az;
-
-    let ab_dot_ab = abx * abx + aby * aby + abz * abz;
-    let ab_dot_ac = abx * acx + aby * acy + abz * acz;
-    let ac_dot_ac = acx * acx + acy * acy + acz * acz;
-
-    let det = ab_dot_ab * ac_dot_ac - ab_dot_ac * ab_dot_ac;
-
-    if det.abs() < 1e-30 {
-        // Degenerate: return centroid projected to sphere
-        let mx = (ax + bx + cx) / 3.0;
-        let my = (ay + by + cy) / 3.0;
-        let mz = (az + bz + cz) / 3.0;
-        let len = (mx * mx + my * my + mz * mz).sqrt();
-        return (
-            mx / len * radius + center[0],
-            my / len * radius + center[1],
-            mz / len * radius + center[2],
-        );
-    }
-
-    let s = (ac_dot_ac * ab_dot_ab - ab_dot_ac * ac_dot_ac) / (2.0 * det);
-    let t = (ab_dot_ab * ac_dot_ac - ab_dot_ac * ab_dot_ab) / (2.0 * det);
-
-    let px = ax + s * abx + t * acx;
-    let py = ay + s * aby + t * acy;
-    let pz = az + s * abz + t * acz;
-
-    // Project onto sphere
-    let len = (px * px + py * py + pz * pz).sqrt();
-    (
-        px / len * radius + center[0],
-        py / len * radius + center[1],
-        pz / len * radius + center[2],
-    )
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 /// Get unit vector from center to vertex.
-fn unit_from_center(vertices: &[f64], vi: usize, center: &[f64]) -> (f64, f64, f64) {
+fn unit_from_center(vertices: &[f64], vi: usize, center: &[f64]) -> [f64; 3] {
     let x = vertices[vi * 3] - center[0];
     let y = vertices[vi * 3 + 1] - center[1];
     let z = vertices[vi * 3 + 2] - center[2];
     let len = (x * x + y * y + z * z).sqrt();
     if len < 1e-30 {
-        (0.0, 0.0, 1.0)
+        [0.0, 0.0, 1.0]
     } else {
-        (x / len, y / len, z / len)
+        [x / len, y / len, z / len]
     }
 }
 
-/// Compute the spherical angle at vertex A in the spherical triangle ABC.
-/// Each point is a unit vector (x, y, z).
-fn spherical_angle(a: (f64, f64, f64), b: (f64, f64, f64), c: (f64, f64, f64)) -> f64 {
-    // Project AB and AC onto the tangent plane at A
-    let ab_dot_a = b.0 * a.0 + b.1 * a.1 + b.2 * a.2;
-    let ac_dot_a = c.0 * a.0 + c.1 * a.1 + c.2 * a.2;
-
-    let tab = (
-        b.0 - ab_dot_a * a.0,
-        b.1 - ab_dot_a * a.1,
-        b.2 - ab_dot_a * a.2,
-    );
-    let tac = (
-        c.0 - ac_dot_a * a.0,
-        c.1 - ac_dot_a * a.1,
-        c.2 - ac_dot_a * a.2,
-    );
-
-    let tab_len = (tab.0 * tab.0 + tab.1 * tab.1 + tab.2 * tab.2).sqrt();
-    let tac_len = (tac.0 * tac.0 + tac.1 * tac.1 + tac.2 * tac.2).sqrt();
-
-    if tab_len < 1e-30 || tac_len < 1e-30 {
-        return 0.0;
-    }
-
-    let cos_angle = (tab.0 * tac.0 + tab.1 * tac.1 + tab.2 * tac.2) / (tab_len * tac_len);
-    cos_angle.clamp(-1.0, 1.0).acos()
+/// The area of the triangle between three points of the unit sphere, positive
+/// when they run counter-clockwise seen from outside.
+///
+/// Unlike the sum of the angles this stays exact when two corners coincide.
+fn spherical_excess(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    2.0 * dot(a, cross(b, c)).atan2(1.0 + dot(a, b) + dot(b, c) + dot(c, a))
 }

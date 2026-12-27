@@ -3,7 +3,7 @@
 //! Quaternion-based rotations with conversions to/from matrices and Euler angles.
 //! All operations use tensor ops for GPU acceleration.
 
-use crate::common::host_vec;
+use crate::common::{host_f64, tensor_of};
 use crate::spatial::traits::rotation::{EulerOrder, Rotation};
 use numr::dtype::DType;
 use numr::error::{Error, Result};
@@ -82,9 +82,8 @@ where
     }
 
     // Extract matrix elements
-    let mat_data: Vec<f64> = host_vec(matrix)?;
-    let device = matrix.device();
-    let _dtype = matrix.dtype();
+    let mat_data: Vec<f64> = host_f64(matrix)?;
+    let (dtype, device) = (matrix.dtype(), matrix.device());
 
     let n = if is_batch { shape[0] } else { 1 };
     let mut quats = Vec::with_capacity(n * 4);
@@ -141,7 +140,7 @@ where
     }
 
     let quat_shape = if is_batch { vec![n, 4] } else { vec![4] };
-    let quaternions = Tensor::<R>::from_slice(&quats, &quat_shape, device)?;
+    let quaternions = tensor_of(&quats, &quat_shape, dtype, device)?;
 
     Ok(Rotation {
         quaternions,
@@ -169,8 +168,8 @@ where
         });
     }
 
-    let angles_data: Vec<f64> = host_vec(angles)?;
-    let device = angles.device();
+    let angles_data: Vec<f64> = host_f64(angles)?;
+    let (dtype, device) = (angles.dtype(), angles.device());
     let n = if is_batch { shape[0] } else { 1 };
 
     let mut quats = Vec::with_capacity(n * 4);
@@ -234,12 +233,39 @@ where
     }
 
     let quat_shape = if is_batch { vec![n, 4] } else { vec![4] };
-    let quaternions = Tensor::<R>::from_slice(&quats, &quat_shape, device)?;
+    let quaternions = tensor_of(&quats, &quat_shape, dtype, device)?;
 
     Ok(Rotation {
         quaternions,
         is_batch,
     })
+}
+
+/// The number of vectors in a shape `[3]` or `[n, 3]`, and whether it has the
+/// batch dimension.
+fn vectors_of_3(shape: &[usize], arg: &'static str) -> Result<(usize, bool)> {
+    match *shape {
+        [3] => Ok((1, false)),
+        [n, 3] => Ok((n, true)),
+        _ => Err(Error::InvalidArgument {
+            arg,
+            reason: format!("Expected shape [3] or [n, 3], got {shape:?}"),
+        }),
+    }
+}
+
+/// The number of rotations two operands pair up to: as many of each, or one
+/// used with all of the other.
+fn paired<R: Runtime<DType = DType>>(r1: &Rotation<R>, r2: &Rotation<R>) -> Result<usize> {
+    let count = |r: &Rotation<R>| r.quaternions.numel() / 4;
+    match (count(r1), count(r2)) {
+        (a, b) if a == b => Ok(a),
+        (1, n) | (n, 1) => Ok(n),
+        (a, b) => Err(Error::InvalidArgument {
+            arg: "r2",
+            reason: format!("Cannot pair {a} rotations with {b}"),
+        }),
+    }
 }
 
 /// Create rotation from axis-angle.
@@ -253,7 +279,13 @@ where
     C: TensorOps<R> + ScalarOps<R> + ReduceOps<R> + RuntimeClient<R>,
 {
     let axis_shape = axis.shape();
-    let is_batch = axis_shape.len() == 2;
+    let (n, is_batch) = vectors_of_3(axis_shape, "axis")?;
+    if angle.numel() != 1 && angle.numel() != n {
+        return Err(Error::InvalidArgument {
+            arg: "angle",
+            reason: format!("Expected 1 or {n} angles, got {:?}", angle.shape()),
+        });
+    }
 
     // Normalize axis
     let axis_norm_sq = if is_batch {
@@ -264,11 +296,10 @@ where
     let axis_norm = client.sqrt(&axis_norm_sq)?;
     let axis_normalized = client.div(axis, &axis_norm.broadcast_to(axis.shape())?)?;
 
-    let axis_data: Vec<f64> = host_vec(&axis_normalized)?;
-    let angle_data: Vec<f64> = host_vec(angle)?;
-    let device = axis.device();
+    let axis_data: Vec<f64> = host_f64(&axis_normalized)?;
+    let angle_data: Vec<f64> = host_f64(angle)?;
+    let (dtype, device) = (axis.dtype(), axis.device());
 
-    let n = if is_batch { axis_shape[0] } else { 1 };
     let mut quats = Vec::with_capacity(n * 4);
 
     for i in 0..n {
@@ -287,7 +318,7 @@ where
     }
 
     let quat_shape = if is_batch { vec![n, 4] } else { vec![4] };
-    let quaternions = Tensor::<R>::from_slice(&quats, &quat_shape, device)?;
+    let quaternions = tensor_of(&quats, &quat_shape, dtype, device)?;
 
     Ok(Rotation {
         quaternions,
@@ -301,13 +332,11 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + ReduceOps<R> + RuntimeClient<R>,
 {
-    let shape = rotvec.shape();
-    let is_batch = shape.len() == 2;
+    let (n, is_batch) = vectors_of_3(rotvec.shape(), "rotvec")?;
 
-    let rotvec_data: Vec<f64> = host_vec(rotvec)?;
-    let device = rotvec.device();
+    let rotvec_data: Vec<f64> = host_f64(rotvec)?;
+    let (dtype, device) = (rotvec.dtype(), rotvec.device());
 
-    let n = if is_batch { shape[0] } else { 1 };
     let mut quats = Vec::with_capacity(n * 4);
 
     for i in 0..n {
@@ -318,25 +347,17 @@ where
 
         let angle = (rx * rx + ry * ry + rz * rz).sqrt();
 
-        if angle < 1e-10 {
-            quats.push(1.0);
-            quats.push(0.0);
-            quats.push(0.0);
-            quats.push(0.0);
+        // sin(angle / 2) / angle, which tends to a half.
+        let s = if angle < 1e-10 {
+            0.5
         } else {
-            let half_angle = angle / 2.0;
-            let s = half_angle.sin() / angle;
-            let c = half_angle.cos();
-
-            quats.push(c);
-            quats.push(rx * s);
-            quats.push(ry * s);
-            quats.push(rz * s);
-        }
+            (angle / 2.0).sin() / angle
+        };
+        quats.extend([(angle / 2.0).cos(), rx * s, ry * s, rz * s]);
     }
 
     let quat_shape = if is_batch { vec![n, 4] } else { vec![4] };
-    let quaternions = Tensor::<R>::from_slice(&quats, &quat_shape, device)?;
+    let quaternions = tensor_of(&quats, &quat_shape, dtype, device)?;
 
     Ok(Rotation {
         quaternions,
@@ -359,9 +380,8 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let quat_data: Vec<f64> = host_vec(&rot.quaternions)?;
-    let device = rot.quaternions.device();
-    let _dtype = rot.quaternions.dtype();
+    let quat_data: Vec<f64> = host_f64(&rot.quaternions)?;
+    let (dtype, device) = (rot.quaternions.dtype(), rot.quaternions.device());
 
     let n = if rot.is_batch {
         rot.quaternions.shape()[0]
@@ -407,7 +427,7 @@ where
         vec![3, 3]
     };
 
-    Tensor::<R>::from_slice(&matrices, &shape, device)
+    tensor_of(&matrices, &shape, dtype, device)
 }
 
 /// The angles around x, y and z of the unit quaternion `[w, x, y, z]`.
@@ -464,8 +484,8 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let quat_data: Vec<f64> = host_vec(&rot.quaternions)?;
-    let device = rot.quaternions.device();
+    let quat_data: Vec<f64> = host_f64(&rot.quaternions)?;
+    let (dtype, device) = (rot.quaternions.dtype(), rot.quaternions.device());
 
     let n = if rot.is_batch {
         rot.quaternions.shape()[0]
@@ -481,7 +501,7 @@ where
 
     let shape = if rot.is_batch { vec![n, 3] } else { vec![3] };
 
-    Tensor::<R>::from_slice(&angles, &shape, device)
+    tensor_of(&angles, &shape, dtype, device)
 }
 
 /// Convert rotation to rotation vector.
@@ -490,8 +510,8 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let quat_data: Vec<f64> = host_vec(&rot.quaternions)?;
-    let device = rot.quaternions.device();
+    let quat_data: Vec<f64> = host_f64(&rot.quaternions)?;
+    let (dtype, device) = (rot.quaternions.dtype(), rot.quaternions.device());
 
     let n = if rot.is_batch {
         rot.quaternions.shape()[0]
@@ -508,24 +528,21 @@ where
         let y = quat_data[offset + 2];
         let z = quat_data[offset + 3];
 
-        let axis_len = (x * x + y * y + z * z).sqrt();
-
-        if axis_len < 1e-10 {
-            rotvecs.push(0.0);
-            rotvecs.push(0.0);
-            rotvecs.push(0.0);
+        // q and -q are one rotation; the one with w >= 0 turns by at most pi.
+        let sign = if w < 0.0 { -1.0 } else { 1.0 };
+        let sin_half = (x * x + y * y + z * z).sqrt();
+        // angle / sin(angle / 2), which tends to 2.
+        let scale = if sin_half < 1e-10 {
+            2.0 * sign
         } else {
-            let angle = 2.0 * axis_len.atan2(w);
-            let scale = angle / axis_len;
-            rotvecs.push(x * scale);
-            rotvecs.push(y * scale);
-            rotvecs.push(z * scale);
-        }
+            2.0 * sin_half.atan2(w.abs()) / sin_half * sign
+        };
+        rotvecs.extend([x * scale, y * scale, z * scale]);
     }
 
     let shape = if rot.is_batch { vec![n, 3] } else { vec![3] };
 
-    Tensor::<R>::from_slice(&rotvecs, &shape, device)
+    tensor_of(&rotvecs, &shape, dtype, device)
 }
 
 /// Apply rotation to vectors.
@@ -542,7 +559,7 @@ where
     let matrix = rotation_as_matrix_impl(client, rot)?;
 
     let vec_shape = vectors.shape();
-    let is_vec_batch = vec_shape.len() == 2;
+    let (_, is_vec_batch) = vectors_of_3(vec_shape, "vectors")?;
 
     if is_vec_batch {
         // vectors: [m, 3], matrix: [3, 3] or [n, 3, 3]
@@ -573,9 +590,15 @@ where
         // Single vector: apply the active rotation R @ v, consistent with the
         // batch-vector path above (which computes `vectors @ R.T` = R @ v).
         // `matrix` is the standard rotation matrix from `rotation_as_matrix_impl`.
-        let v = vectors.reshape(&[3, 1])?;
-        let result = client.matmul(&matrix, &v)?;
-        result.reshape(&[3])
+        // For a batch of rotations the vector meets their rows all at once.
+        let rows = matrix.reshape(&[matrix.numel() / 3, 3])?;
+        let v = vectors.contiguous()?.reshape(&[3, 1])?;
+        let result = client.matmul(&rows, &v)?;
+        if rot.is_batch {
+            result.reshape(&[matrix.shape()[0], 3])
+        } else {
+            result.reshape(&[3])
+        }
     }
 }
 
@@ -589,9 +612,9 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let q1_data: Vec<f64> = host_vec(&r1.quaternions)?;
-    let q2_data: Vec<f64> = host_vec(&r2.quaternions)?;
-    let device = r1.quaternions.device();
+    let q1_data: Vec<f64> = host_f64(&r1.quaternions)?;
+    let q2_data: Vec<f64> = host_f64(&r2.quaternions)?;
+    let (dtype, device) = (r1.quaternions.dtype(), r1.quaternions.device());
 
     let is_batch = r1.is_batch || r2.is_batch;
     let n1 = if r1.is_batch {
@@ -604,7 +627,7 @@ where
     } else {
         1
     };
-    let n = n1.max(n2);
+    let n = paired(r1, r2)?;
 
     let mut quats = Vec::with_capacity(n * 4);
 
@@ -630,7 +653,7 @@ where
     }
 
     let quat_shape = if is_batch { vec![n, 4] } else { vec![4] };
-    let quaternions = Tensor::<R>::from_slice(&quats, &quat_shape, device)?;
+    let quaternions = tensor_of(&quats, &quat_shape, dtype, device)?;
 
     Ok(Rotation {
         quaternions,
@@ -644,8 +667,8 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let quat_data: Vec<f64> = host_vec(&rot.quaternions)?;
-    let device = rot.quaternions.device();
+    let quat_data: Vec<f64> = host_f64(&rot.quaternions)?;
+    let (dtype, device) = (rot.quaternions.dtype(), rot.quaternions.device());
 
     let n = if rot.is_batch {
         rot.quaternions.shape()[0]
@@ -665,7 +688,7 @@ where
     }
 
     let quat_shape = if rot.is_batch { vec![n, 4] } else { vec![4] };
-    let quaternions = Tensor::<R>::from_slice(&quats, &quat_shape, device)?;
+    let quaternions = tensor_of(&quats, &quat_shape, dtype, device)?;
 
     Ok(Rotation {
         quaternions,
@@ -684,9 +707,9 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let q1_data: Vec<f64> = host_vec(&r1.quaternions)?;
-    let q2_data: Vec<f64> = host_vec(&r2.quaternions)?;
-    let device = r1.quaternions.device();
+    let q1_data: Vec<f64> = host_f64(&r1.quaternions)?;
+    let q2_data: Vec<f64> = host_f64(&r2.quaternions)?;
+    let (dtype, device) = (r1.quaternions.dtype(), r1.quaternions.device());
 
     let is_batch = r1.is_batch || r2.is_batch;
     let n1 = if r1.is_batch {
@@ -699,7 +722,7 @@ where
     } else {
         1
     };
-    let n = n1.max(n2);
+    let n = paired(r1, r2)?;
 
     let mut quats = Vec::with_capacity(n * 4);
 
@@ -718,7 +741,7 @@ where
         let z2 = q2_data[i2 + 3];
 
         // Compute dot product
-        let mut dot = w1 * w2 + x1 * x2 + y1 * y2 + z1 * z2;
+        let dot = w1 * w2 + x1 * x2 + y1 * y2 + z1 * z2;
 
         // If negative dot, negate one quaternion to take shorter path
         if dot < 0.0 {
@@ -726,14 +749,15 @@ where
             x1 = -x1;
             y1 = -y1;
             z1 = -z1;
-            dot = -dot;
         }
 
-        let (scale1, scale2) = if dot > 0.9995 {
-            // Linear interpolation for nearly identical quaternions
+        // The angle from the chord, which a cosine near 1 cannot resolve.
+        let chord =
+            ((w2 - w1).powi(2) + (x2 - x1).powi(2) + (y2 - y1).powi(2) + (z2 - z1).powi(2)).sqrt();
+        let theta = 2.0 * (chord / 2.0).min(1.0).asin();
+        let (scale1, scale2) = if theta < 1e-8 {
             (1.0 - t, t)
         } else {
-            let theta = dot.acos();
             let sin_theta = theta.sin();
             (
                 ((1.0 - t) * theta).sin() / sin_theta,
@@ -748,7 +772,7 @@ where
     }
 
     let quat_shape = if is_batch { vec![n, 4] } else { vec![4] };
-    let quaternions = Tensor::<R>::from_slice(&quats, &quat_shape, device)?;
+    let quaternions = tensor_of(&quats, &quat_shape, dtype, device)?;
 
     Ok(Rotation {
         quaternions,
@@ -813,8 +837,8 @@ where
     R: Runtime<DType = DType>,
     C: TensorOps<R> + ScalarOps<R> + RuntimeClient<R>,
 {
-    let quat_data: Vec<f64> = host_vec(&rot.quaternions)?;
-    let device = rot.quaternions.device();
+    let quat_data: Vec<f64> = host_f64(&rot.quaternions)?;
+    let (dtype, device) = (rot.quaternions.dtype(), rot.quaternions.device());
 
     let n = if rot.is_batch {
         rot.quaternions.shape()[0]
@@ -838,7 +862,7 @@ where
 
     let shape = if rot.is_batch { vec![n] } else { vec![] };
 
-    Tensor::<R>::from_slice(&angles, &shape, device)
+    tensor_of(&angles, &shape, dtype, device)
 }
 
 #[cfg(test)]

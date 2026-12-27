@@ -14,7 +14,8 @@ use super::rotation::Rotation;
 /// Result of Procrustes analysis.
 #[derive(Debug, Clone)]
 pub struct ProcrustesResult<R: Runtime<DType = DType>> {
-    /// Optimal rotation to align source to target.
+    /// Optimal rotation to align source to target. A quaternion cannot hold a
+    /// reflection: where one was allowed and found, only `transformed` has it.
     pub rotation: Rotation<R>,
 
     /// Optimal translation vector `[d]`.
@@ -58,7 +59,8 @@ pub trait ProcrustesAlgorithms<R: Runtime<DType = DType>> {
     /// 2. Compute cross-covariance matrix H = source_centered.T @ target_centered
     /// 3. SVD: H = U @ S @ Vt
     /// 4. Optimal rotation: R = V @ U.T
-    /// 5. Handle reflection: if det(R) < 0 and reflection=false, flip sign
+    /// 5. Handle reflection: if det(R) < 0 and reflection=false, flip the last
+    ///    column of V and the sign of the last singular value
     /// 6. If scaling: scale = trace(S) / ||source_centered||²
     /// 7. Translation: t = target_centroid - scale * R @ source_centroid
     ///
@@ -98,7 +100,7 @@ pub trait ProcrustesAlgorithms<R: Runtime<DType = DType>> {
     ///
     /// # Algorithm
     ///
-    /// SVD of A.T @ B = U @ S @ Vt, then R = V @ U.T
+    /// SVD of A.T @ B = U @ S @ Vt, then R = U @ Vt
     fn orthogonal_procrustes(&self, a: &Tensor<R>, b: &Tensor<R>) -> Result<(Tensor<R>, f64)>;
 }
 

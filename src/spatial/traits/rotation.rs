@@ -85,7 +85,7 @@ pub trait RotationAlgorithms<R: Runtime<DType = DType>> {
     ///
     /// # Arguments
     ///
-    /// * `axis` - Unit rotation axis with shape `[3]` or `[n, 3]`
+    /// * `axis` - Rotation axis of any length but 0, with shape `[3]` or `[n, 3]`
     /// * `angle` - Rotation angle in radians with shape `[]` or `[n]`
     ///
     /// # Returns
@@ -126,7 +126,7 @@ pub trait RotationAlgorithms<R: Runtime<DType = DType>> {
 
     /// Convert rotation to rotation vector (Rodrigues representation).
     ///
-    /// Returns rotation vector with shape `[3]` or `[n, 3]`.
+    /// Returns rotation vector with shape `[3]` or `[n, 3]`, of length at most pi.
     fn rotation_as_rotvec(&self, rot: &Rotation<R>) -> Result<Tensor<R>>;
 
     /// Apply rotation to vectors.
@@ -134,11 +134,12 @@ pub trait RotationAlgorithms<R: Runtime<DType = DType>> {
     /// # Arguments
     ///
     /// * `rot` - The rotation
-    /// * `vectors` - Vectors to rotate with shape `[3]`, `[m, 3]`, or compatible batch shape
+    /// * `vectors` - Vectors to rotate with shape `[3]` or `[m, 3]`
     ///
     /// # Returns
     ///
-    /// Rotated vectors with same shape as input.
+    /// Rotated vectors with same shape as input, or with the number of rotations
+    /// in front of it for a batch.
     fn rotation_apply(&self, rot: &Rotation<R>, vectors: &Tensor<R>) -> Result<Tensor<R>>;
 
     /// Compose two rotations (multiplication).
