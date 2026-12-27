@@ -2,7 +2,7 @@
 //!
 //! Provides algorithms for signal analysis and transformation.
 use crate::DType;
-use crate::common::host_vec;
+use crate::common::{host_f64, tensor_of};
 
 use numr::error::Result;
 use numr::runtime::Runtime;
@@ -123,8 +123,8 @@ impl<R: Runtime<DType = DType>> HilbertResult<R> {
     ///
     /// Computes `sqrt(real² + imag²)`.
     pub fn envelope(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = host_vec(&self.real)?;
-        let im: Vec<f64> = host_vec(&self.imag)?;
+        let re: Vec<f64> = host_f64(&self.real)?;
+        let im: Vec<f64> = host_f64(&self.imag)?;
         let n = re.len();
 
         let env: Vec<f64> = re
@@ -134,15 +134,15 @@ impl<R: Runtime<DType = DType>> HilbertResult<R> {
             .collect();
 
         let device = self.real.device();
-        Tensor::from_slice(&env, &[n], device)
+        tensor_of(&env, &[n], self.real.dtype(), device)
     }
 
     /// Get instantaneous phase in radians.
     ///
     /// Computes `atan2(imag, real)`.
     pub fn instantaneous_phase(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = host_vec(&self.real)?;
-        let im: Vec<f64> = host_vec(&self.imag)?;
+        let re: Vec<f64> = host_f64(&self.real)?;
+        let im: Vec<f64> = host_f64(&self.imag)?;
         let n = re.len();
 
         let phase: Vec<f64> = re
@@ -152,15 +152,15 @@ impl<R: Runtime<DType = DType>> HilbertResult<R> {
             .collect();
 
         let device = self.real.device();
-        Tensor::from_slice(&phase, &[n], device)
+        tensor_of(&phase, &[n], self.real.dtype(), device)
     }
 
     /// Get instantaneous frequency in radians per sample.
     ///
     /// Computes the derivative of the unwrapped phase.
     pub fn instantaneous_frequency(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = host_vec(&self.real)?;
-        let im: Vec<f64> = host_vec(&self.imag)?;
+        let re: Vec<f64> = host_f64(&self.real)?;
+        let im: Vec<f64> = host_f64(&self.imag)?;
         let n = re.len();
 
         // Compute phase
@@ -187,7 +187,7 @@ impl<R: Runtime<DType = DType>> HilbertResult<R> {
         }
 
         let device = self.real.device();
-        Tensor::from_slice(&freq, &[n], device)
+        tensor_of(&freq, &[n], self.real.dtype(), device)
     }
 }
 

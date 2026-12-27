@@ -2,7 +2,7 @@
 //!
 //! Provides algorithms for power spectral density estimation.
 use crate::DType;
-use crate::common::host_vec;
+use crate::common::{host_f64, tensor_of};
 
 use numr::error::Result;
 use numr::runtime::Runtime;
@@ -322,8 +322,8 @@ pub struct CsdResult<R: Runtime<DType = DType>> {
 impl<R: Runtime<DType = DType>> CsdResult<R> {
     /// Get magnitude of cross spectral density.
     pub fn magnitude(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = host_vec(&self.pxy_real)?;
-        let im: Vec<f64> = host_vec(&self.pxy_imag)?;
+        let re: Vec<f64> = host_f64(&self.pxy_real)?;
+        let im: Vec<f64> = host_f64(&self.pxy_imag)?;
         let n = re.len();
 
         let mag: Vec<f64> = re
@@ -333,13 +333,13 @@ impl<R: Runtime<DType = DType>> CsdResult<R> {
             .collect();
 
         let device = self.pxy_real.device();
-        Tensor::from_slice(&mag, &[n], device)
+        tensor_of(&mag, &[n], self.pxy_real.dtype(), device)
     }
 
     /// Get phase of cross spectral density in radians.
     pub fn phase(&self) -> Result<Tensor<R>> {
-        let re: Vec<f64> = host_vec(&self.pxy_real)?;
-        let im: Vec<f64> = host_vec(&self.pxy_imag)?;
+        let re: Vec<f64> = host_f64(&self.pxy_real)?;
+        let im: Vec<f64> = host_f64(&self.pxy_imag)?;
         let n = re.len();
 
         let phase: Vec<f64> = re
@@ -349,7 +349,7 @@ impl<R: Runtime<DType = DType>> CsdResult<R> {
             .collect();
 
         let device = self.pxy_real.device();
-        Tensor::from_slice(&phase, &[n], device)
+        tensor_of(&phase, &[n], self.pxy_real.dtype(), device)
     }
 }
 

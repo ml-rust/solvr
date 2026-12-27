@@ -2,12 +2,13 @@
 //!
 //! Uses numr tensor ops - backend-optimized (SIMD on CPU, kernels on GPU).
 use crate::DType;
+use crate::common::tensor_of;
 
 use crate::signal::impl_generic::helpers::{DetrendMode, detrend_tensor_impl, power_spectrum_impl};
 use crate::signal::impl_generic::spectral::helpers::{
-    generate_window, onesided_factors, two_sided_source_bins,
+    generate_window, onesided_factors, power_scale, two_sided_source_bins,
 };
-use crate::signal::traits::spectral::{Detrend, PeriodogramParams, PeriodogramResult, PsdScaling};
+use crate::signal::traits::spectral::{Detrend, PeriodogramParams, PeriodogramResult};
 use numr::algorithm::fft::{FftAlgorithms, FftNormalization};
 use numr::error::{Error, Result};
 use numr::ops::{ComplexOps, ReduceOps, ScalarOps, ShapeOps, TensorOps, UtilityOps};
@@ -47,12 +48,7 @@ where
     let nfft = nfft_requested.next_power_of_two();
 
     // Generate window tensor
-    let window = generate_window(&params.window, n, &params.device)?;
-
-    // Compute window sum of squares for normalization
-    let win_sq = client.mul(&window, &window)?;
-    let win_sum_sq_tensor = client.sum(&win_sq, &[0], false)?;
-    let win_sum_sq: f64 = win_sum_sq_tensor.item()?;
+    let window = generate_window(&params.window, n, x.dtype(), &params.device)?;
 
     // Apply detrending
     let detrend_mode = match params.detrend {
@@ -80,14 +76,7 @@ where
     let power = power_spectrum_impl(client, &fft_result)?;
 
     // Apply scaling
-    let scale = match params.scaling {
-        PsdScaling::Density => 1.0 / (params.fs * win_sum_sq),
-        PsdScaling::Spectrum => {
-            // A sine's peak reads its power, whatever the window.
-            let win_sum: f64 = client.sum(&window, &[0], false)?.item()?;
-            1.0 / (win_sum * win_sum)
-        }
-    };
+    let scale = power_scale(client, &window, params.fs, params.scaling)?;
 
     let psd_scaled = client.mul_scalar(&power, scale)?;
 
@@ -96,7 +85,12 @@ where
     // `fftfreq` order. A real signal's spectrum is symmetric.
     let (psd_final, freqs) = if params.onesided {
         let factors = onesided_factors(nfft);
-        let factors = Tensor::from_slice(&factors, &[factors.len()], &params.device)?;
+        let factors = tensor_of(
+            &factors,
+            &[factors.len()],
+            psd_scaled.dtype(),
+            &params.device,
+        )?;
         let psd_final = client.mul(&psd_scaled, &factors)?;
         let freqs = client.rfftfreq(nfft, 1.0 / params.fs, psd_final.dtype(), &params.device)?;
         (psd_final, freqs)

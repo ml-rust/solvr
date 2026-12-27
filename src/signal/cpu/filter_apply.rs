@@ -20,7 +20,7 @@
 //! For GPU users who need IIR filtering, transfer data to CPU explicitly,
 //! call these functions, then transfer back if needed.
 
-use crate::common::{host_vec, len_1d};
+use crate::common::{host_f64, len_1d, tensor_of};
 use crate::signal::filter::types::SosFilter;
 use crate::signal::traits::filter_apply::{
     FilterApplicationAlgorithms, LfilterResult, PadType, SosfiltResult,
@@ -82,8 +82,8 @@ impl FilterApplicationAlgorithms<CpuRuntime> for CpuClient {
 /// `b` and `a` divided by `a[0]` and padded with zeros to one length.
 fn normalized(b: &Tensor<CpuRuntime>, a: &Tensor<CpuRuntime>) -> Result<(Vec<f64>, Vec<f64>)> {
     let len = len_1d(b, "b")?.max(len_1d(a, "a")?);
-    let mut b: Vec<f64> = host_vec(b)?;
-    let mut a: Vec<f64> = host_vec(a)?;
+    let mut b: Vec<f64> = host_f64(b)?;
+    let mut a: Vec<f64> = host_f64(a)?;
     let a0 = a[0];
     if a0.abs() < 1e-30 {
         return Err(Error::InvalidArgument {
@@ -139,7 +139,7 @@ fn forward_backward(
     filter: impl Fn(&mut [f64]),
 ) -> Result<Tensor<CpuRuntime>> {
     let n = len_1d(x, "x")?;
-    let x_data: Vec<f64> = host_vec(x)?;
+    let x_data: Vec<f64> = host_f64(x)?;
     let padlen = if padtype == PadType::None { 0 } else { padlen };
     if n <= padlen {
         return Err(Error::InvalidArgument {
@@ -167,7 +167,7 @@ fn forward_backward(
     filter(&mut y);
     y.reverse();
 
-    Tensor::from_slice(&y[padlen..padlen + n], &[n], x.device())
+    tensor_of(&y[padlen..padlen + n], &[n], x.dtype(), x.device())
 }
 
 /// Apply IIR/FIR filter using Direct Form II transposed.
@@ -180,7 +180,7 @@ fn lfilter_impl(
     let (b, a) = normalized(b, a)?;
     let state_len = b.len() - 1;
     let mut z = match zi {
-        Some(zi) => host_vec(zi)?,
+        Some(zi) => host_f64(zi)?,
         None => vec![0.0; state_len],
     };
     if z.len() != state_len {
@@ -191,13 +191,13 @@ fn lfilter_impl(
     }
 
     check_1d(x)?;
-    let mut y: Vec<f64> = host_vec(x)?;
+    let mut y: Vec<f64> = host_f64(x)?;
     run(&b, &a, &mut y, &mut z);
 
     let device = x.device();
     Ok(LfilterResult {
-        y: Tensor::from_slice(&y, &[y.len()], device)?,
-        zf: Tensor::from_slice(&z, &[state_len], device)?,
+        y: tensor_of(&y, &[y.len()], x.dtype(), device)?,
+        zf: tensor_of(&z, &[state_len], x.dtype(), device)?,
     })
 }
 
@@ -232,7 +232,7 @@ fn filtfilt_impl(
 
 /// The sections' numerators and denominators, each divided by its `a0`.
 fn normalized_sections(sos: &SosFilter<CpuRuntime>) -> Result<Vec<([f64; 3], [f64; 3])>> {
-    let data: Vec<f64> = host_vec(&sos.sections)?;
+    let data: Vec<f64> = host_f64(&sos.sections)?;
     let (sections, _) = data.as_chunks::<6>();
     sections
         .iter()
@@ -266,7 +266,7 @@ fn sosfilt_impl(
     }
 
     let mut z: Vec<f64> = match zi {
-        Some(zi) => host_vec(zi)?,
+        Some(zi) => host_f64(zi)?,
         None => vec![0.0; 2 * sections.len()],
     };
     if z.len() != 2 * sections.len() {
@@ -276,14 +276,14 @@ fn sosfilt_impl(
         });
     }
 
-    let mut y: Vec<f64> = host_vec(x)?;
+    let mut y: Vec<f64> = host_f64(x)?;
     for ((b, a), z) in sections.iter().zip(z.chunks_mut(2)) {
         run(b, a, &mut y, z);
     }
 
     Ok(SosfiltResult {
-        y: Tensor::from_slice(&y, &[y.len()], device)?,
-        zf: Tensor::from_slice(&z, &[sections.len(), 2], device)?,
+        y: tensor_of(&y, &[y.len()], x.dtype(), device)?,
+        zf: tensor_of(&z, &[sections.len(), 2], x.dtype(), device)?,
     })
 }
 

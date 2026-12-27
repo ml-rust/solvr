@@ -6,7 +6,7 @@
 //! number of frequencies. GPU can help parallelize across frequencies, but
 //! the algorithm structure limits potential speedup compared to FFT-based methods.
 use crate::DType;
-use crate::common::{host_vec, len_1d};
+use crate::common::{host_f64, len_1d, scalar_f64, tensor_of};
 
 use numr::error::{Error, Result};
 use numr::ops::{ReduceOps, ScalarOps, TensorOps, UtilityOps};
@@ -59,14 +59,14 @@ where
     // Compute variance for normalization
     // ddof=0 for population variance
     let x_var_tensor = client.var(&x_centered, &[0], false, 0)?;
-    let x_var: f64 = x_var_tensor.item()?;
+    let x_var: f64 = scalar_f64(&x_var_tensor)?;
 
     // Get frequency values for iteration
     // Note: Lomb-Scargle requires per-frequency tau computation which involves
     // atan2 - this is not easily vectorizable across frequencies without
     // outer product operations. We iterate over frequencies but use tensor
     // ops within each frequency computation.
-    let freqs_data: Vec<f64> = host_vec(freqs)?;
+    let freqs_data: Vec<f64> = host_f64(freqs)?;
     let mut power_vec = Vec::with_capacity(n_freqs);
     let least_squares = n_samples as f64 * if dtype == DType::F64 { 1e-20 } else { 1e-9 };
 
@@ -84,8 +84,8 @@ where
         // Sum to compute tau
         let sin_sum = client.sum(&sin_2wt, &[0], false)?;
         let cos_sum = client.sum(&cos_2wt, &[0], false)?;
-        let sin_val: f64 = sin_sum.item()?;
-        let cos_val: f64 = cos_sum.item()?;
+        let sin_val: f64 = scalar_f64(&sin_sum)?;
+        let cos_val: f64 = scalar_f64(&cos_sum)?;
 
         // Compute omega*(t - tau) = omega*t - omega*tau
         let omega_tau = sin_val.atan2(cos_val) / 2.0;
@@ -106,10 +106,10 @@ where
         let cos2_sum_tensor = client.sum(&cos_sq, &[0], false)?;
         let sin2_sum_tensor = client.sum(&sin_sq, &[0], false)?;
 
-        let cos_sum_val: f64 = cos_sum_tensor.item()?;
-        let sin_sum_val: f64 = sin_sum_tensor.item()?;
-        let cos2_val: f64 = cos2_sum_tensor.item()?;
-        let sin2_val: f64 = sin2_sum_tensor.item()?;
+        let cos_sum_val: f64 = scalar_f64(&cos_sum_tensor)?;
+        let sin_sum_val: f64 = scalar_f64(&sin_sum_tensor)?;
+        let cos2_val: f64 = scalar_f64(&cos2_sum_tensor)?;
+        let sin2_val: f64 = scalar_f64(&sin2_sum_tensor)?;
 
         // At frequency 0, or half the rate of evenly spaced samples, one of the
         // two waves is zero at every sample and its share is rounding error.
@@ -132,5 +132,5 @@ where
         power_vec.push(p);
     }
 
-    Tensor::from_slice(&power_vec, &[n_freqs], device)
+    tensor_of(&power_vec, &[n_freqs], dtype, device)
 }

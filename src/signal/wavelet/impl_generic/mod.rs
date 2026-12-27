@@ -1,6 +1,6 @@
 //! Generic implementations of wavelet transform algorithms.
 use crate::DType;
-use crate::common::host_vec;
+use crate::common::{host_f64, tensor_of};
 
 use super::traits::{CwtResult, Dwt2dResult, DwtResult, ExtensionMode, WavedecResult};
 use super::types::Wavelet;
@@ -20,7 +20,7 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + TensorOps<R> + RuntimeClient<R>,
 {
-    let x_data: Vec<f64> = host_vec(x)?;
+    let x_data: Vec<f64> = host_f64(x)?;
     let n = x_data.len();
     let device = x.device();
 
@@ -35,8 +35,8 @@ where
     let (approx, detail) = analyze(&x_data, wavelet, mode);
 
     Ok(DwtResult {
-        approx: Tensor::from_slice(&approx, &[approx.len()], device)?,
-        detail: Tensor::from_slice(&detail, &[detail.len()], device)?,
+        approx: tensor_of(&approx, &[approx.len()], x.dtype(), device)?,
+        detail: tensor_of(&detail, &[detail.len()], x.dtype(), device)?,
     })
 }
 
@@ -52,14 +52,14 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + TensorOps<R> + RuntimeClient<R>,
 {
-    let approx: Vec<f64> = host_vec(&coeffs.approx)?;
-    let detail: Vec<f64> = host_vec(&coeffs.detail)?;
+    let approx: Vec<f64> = host_f64(&coeffs.approx)?;
+    let detail: Vec<f64> = host_f64(&coeffs.detail)?;
     let device = coeffs.approx.device();
 
     check_filters(wavelet)?;
     let result = synthesize(&approx, &detail, wavelet)?;
 
-    Tensor::from_slice(&result, &[result.len()], device)
+    tensor_of(&result, &[result.len()], coeffs.approx.dtype(), device)
 }
 
 /// Multi-level wavelet decomposition.
@@ -144,7 +144,7 @@ where
 
     let rows = shape[0];
     let cols = shape[1];
-    let x_data: Vec<f64> = host_vec(x)?;
+    let x_data: Vec<f64> = host_f64(x)?;
     let device = x.device();
 
     if rows == 0 || cols == 0 {
@@ -167,7 +167,7 @@ where
     let (ll, lh, new_rows) = columns(&row_lo);
     let (hl, hh, _) = columns(&row_hi);
 
-    let band = |x: &[f64]| Tensor::from_slice(x, &[new_rows, new_cols], device);
+    let band = |band: &[f64]| tensor_of(band, &[new_rows, new_cols], x.dtype(), device);
     Ok(Dwt2dResult {
         ll: band(&ll)?,
         lh: band(&lh)?,
@@ -204,10 +204,10 @@ where
 
     check_filters(wavelet)?;
 
-    let ll: Vec<f64> = host_vec(&coeffs.ll)?;
-    let lh: Vec<f64> = host_vec(&coeffs.lh)?;
-    let hl: Vec<f64> = host_vec(&coeffs.hl)?;
-    let hh: Vec<f64> = host_vec(&coeffs.hh)?;
+    let ll: Vec<f64> = host_f64(&coeffs.ll)?;
+    let lh: Vec<f64> = host_f64(&coeffs.lh)?;
+    let hl: Vec<f64> = host_f64(&coeffs.hl)?;
+    let hh: Vec<f64> = host_f64(&coeffs.hh)?;
 
     // Columns first, then rows: the forward transform undone in reverse.
     let columns = |lo: &[f64], hi: &[f64]| -> Result<(Vec<f64>, usize)> {
@@ -220,7 +220,7 @@ where
     let (hi, _) = columns(&hl, &hh)?;
     let (result, new_cols) = synthesize_rows(&lo, &hi, cols, wavelet)?;
 
-    Tensor::from_slice(&result, &[new_rows, new_cols], device)
+    tensor_of(&result, &[new_rows, new_cols], coeffs.ll.dtype(), device)
 }
 
 /// Compute continuous wavelet transform.
@@ -234,8 +234,8 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + TensorOps<R> + RuntimeClient<R>,
 {
-    let x_data: Vec<f64> = host_vec(x)?;
-    let scales_data: Vec<f64> = host_vec(scales)?;
+    let x_data: Vec<f64> = host_f64(x)?;
+    let scales_data: Vec<f64> = host_f64(scales)?;
     let n = x_data.len();
     let num_scales = scales_data.len();
     let device = x.device();
@@ -295,8 +295,8 @@ where
     }
 
     Ok(CwtResult {
-        coeffs_real: Tensor::from_slice(&coeffs_real, &[num_scales, n], device)?,
-        coeffs_imag: Tensor::from_slice(&coeffs_imag, &[num_scales, n], device)?,
+        coeffs_real: tensor_of(&coeffs_real, &[num_scales, n], x.dtype(), device)?,
+        coeffs_imag: tensor_of(&coeffs_imag, &[num_scales, n], x.dtype(), device)?,
         scales: scales.clone(),
     })
 }

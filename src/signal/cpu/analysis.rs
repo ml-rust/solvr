@@ -3,7 +3,7 @@
 //! Some algorithms (hilbert, resample) are GPU-accelerable and delegate to impl_generic.
 //! Others (decimate, find_peaks, savgol) are CPU-only due to their sequential access patterns.
 
-use crate::common::{host_vec, len_1d};
+use crate::common::{host_f64, len_1d, tensor_of};
 use crate::signal::filter::{FilterOutput, FilterType, IirDesignAlgorithms};
 use crate::signal::impl_generic::{
     apply_fir_lowpass, compute_prominences, compute_savgol_coeffs, compute_widths,
@@ -100,9 +100,9 @@ fn decimate_cpu(
             })?;
             if params.zero_phase {
                 let padlen = (3 * (params.n + 1)).min(n - 1);
-                host_vec(&client.sosfiltfilt(sos, x, None, Some(padlen))?)?
+                host_f64(&client.sosfiltfilt(sos, x, None, Some(padlen))?)?
             } else {
-                host_vec(&client.sosfilt(sos, x, None)?.y)?
+                host_f64(&client.sosfilt(sos, x, None)?.y)?
             }
         }
         DecimateFilterImpl::Fir => {
@@ -116,7 +116,7 @@ fn decimate_cpu(
             };
             let half = params.n.checked_mul(q).ok_or_else(too_long)?;
             let taps = half.checked_mul(2).ok_or_else(too_long)? + 1;
-            let x_data: Vec<f64> = host_vec(x)?;
+            let x_data: Vec<f64> = host_f64(x)?;
             let mut y = apply_fir_lowpass(&x_data, 0.5 / q as f64, taps);
             if !params.zero_phase {
                 // As a causal filter gives it: later by half its length.
@@ -138,7 +138,7 @@ fn decimate_cpu(
         }
     }
 
-    Tensor::from_slice(&result, &[result.len()], device)
+    tensor_of(&result, &[result.len()], x.dtype(), device)
 }
 
 /// Find peaks in a signal (CPU implementation).
@@ -147,7 +147,7 @@ fn decimate_cpu(
 /// sequential filtering operations.
 fn find_peaks_cpu(x: &Tensor<CpuRuntime>, params: PeakParams) -> Result<PeakResult<CpuRuntime>> {
     // CPU-specific: extract data for processing
-    let x_data: Vec<f64> = host_vec(x)?;
+    let x_data: Vec<f64> = host_f64(x)?;
     let n = x_data.len();
     let device = x.device();
 
@@ -155,7 +155,7 @@ fn find_peaks_cpu(x: &Tensor<CpuRuntime>, params: PeakParams) -> Result<PeakResu
         // Need at least 3 points to find a peak
         return Ok(PeakResult {
             indices: vec![],
-            heights: Tensor::from_slice(&[] as &[f64], &[0], device)?,
+            heights: tensor_of(&[], &[0], x.dtype(), device)?,
             prominences: None,
         });
     }
@@ -210,7 +210,7 @@ fn find_peaks_cpu(x: &Tensor<CpuRuntime>, params: PeakParams) -> Result<PeakResu
             .map(|((&i, p), _)| (i, p))
             .unzip();
         peaks = kept;
-        Some(Tensor::from_slice(&proms, &[proms.len()], device)?)
+        Some(tensor_of(&proms, &[proms.len()], x.dtype(), device)?)
     } else {
         None
     };
@@ -220,7 +220,7 @@ fn find_peaks_cpu(x: &Tensor<CpuRuntime>, params: PeakParams) -> Result<PeakResu
 
     Ok(PeakResult {
         indices: peaks,
-        heights: Tensor::from_slice(&heights, &[heights.len()], device)?,
+        heights: tensor_of(&heights, &[heights.len()], x.dtype(), device)?,
         prominences,
     })
 }
@@ -236,7 +236,7 @@ fn savgol_filter_cpu(
     deriv: usize,
 ) -> Result<Tensor<CpuRuntime>> {
     // CPU-specific: extract data for processing
-    let x_data: Vec<f64> = host_vec(x)?;
+    let x_data: Vec<f64> = host_f64(x)?;
     let n = x_data.len();
     let device = x.device();
 
@@ -298,7 +298,7 @@ fn savgol_filter_cpu(
         result.push(sum);
     }
 
-    Tensor::from_slice(&result, &[n], device)
+    tensor_of(&result, &[n], x.dtype(), device)
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //!
 //! Uses numr tensor ops - backend-optimized (SIMD on CPU, kernels on GPU).
 use crate::DType;
-use crate::common::len_1d;
+use crate::common::{len_1d, tensor_of};
 
 use crate::signal::traits::analysis::HilbertResult;
 use numr::algorithm::fft::{FftAlgorithms, FftDirection, FftNormalization};
@@ -67,7 +67,7 @@ where
     }
     // Negative frequencies (h_data[half+1..]) stay at 0
 
-    let h = Tensor::from_slice(&h_data, &[n], device)?;
+    let h = tensor_of(&h_data, &[n], x.dtype(), device)?;
 
     // Multiply FFT by H
     // Need to handle Complex * Real: extract real/imag, multiply, recombine

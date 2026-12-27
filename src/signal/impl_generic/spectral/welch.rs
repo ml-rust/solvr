@@ -2,14 +2,15 @@
 //!
 //! Uses numr tensor ops - backend-optimized (SIMD on CPU, kernels on GPU).
 use crate::DType;
+use crate::common::tensor_of;
 
 use crate::signal::impl_generic::helpers::{
     DetrendMode, detrend_tensor_impl, extract_segments_impl, power_spectrum_impl,
 };
 use crate::signal::impl_generic::spectral::helpers::{
-    generate_window, onesided_factors, two_sided_source_bins,
+    generate_window, onesided_factors, power_scale, two_sided_source_bins,
 };
-use crate::signal::traits::spectral::{Detrend, PsdScaling, WelchParams, WelchResult};
+use crate::signal::traits::spectral::{Detrend, WelchParams, WelchResult};
 use numr::algorithm::fft::{FftAlgorithms, FftNormalization};
 use numr::error::{Error, Result};
 use numr::ops::{ComplexOps, ReduceOps, ScalarOps, ShapeOps, TensorOps, UtilityOps};
@@ -66,12 +67,7 @@ where
     }
 
     // Generate window tensor
-    let window = generate_window(&params.window, nperseg, &params.device)?;
-
-    // Compute window sum of squares for normalization
-    let win_sq = client.mul(&window, &window)?;
-    let win_sum_sq_tensor = client.sum(&win_sq, &[0], false)?;
-    let win_sum_sq: f64 = win_sum_sq_tensor.item()?;
+    let window = generate_window(&params.window, nperseg, x.dtype(), &params.device)?;
 
     // Extract overlapping segments as 2D tensor [num_segments, nperseg]
     let segments = extract_segments_impl(client, x, nperseg, noverlap)?;
@@ -110,14 +106,7 @@ where
     let psd_avg = client.div_scalar(&psd_sum, num_segments as f64)?;
 
     // Apply scaling
-    let scale = match params.scaling {
-        PsdScaling::Density => 1.0 / (params.fs * win_sum_sq),
-        PsdScaling::Spectrum => {
-            // A sine's peak reads its power, whatever the window.
-            let win_sum: f64 = client.sum(&window, &[0], false)?.item()?;
-            1.0 / (win_sum * win_sum)
-        }
-    };
+    let scale = power_scale(client, &window, params.fs, params.scaling)?;
 
     let psd_scaled = client.mul_scalar(&psd_avg, scale)?;
 
@@ -126,7 +115,12 @@ where
     // `fftfreq` order. A real signal's spectrum is symmetric.
     let (psd_final, freqs) = if params.onesided {
         let factors = onesided_factors(nfft);
-        let factors = Tensor::from_slice(&factors, &[factors.len()], &params.device)?;
+        let factors = tensor_of(
+            &factors,
+            &[factors.len()],
+            psd_scaled.dtype(),
+            &params.device,
+        )?;
         let psd_final = client.mul(&psd_scaled, &factors)?;
         let freqs = client.rfftfreq(nfft, 1.0 / params.fs, psd_final.dtype(), &params.device)?;
         (psd_final, freqs)

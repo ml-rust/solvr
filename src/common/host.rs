@@ -81,3 +81,15 @@ pub(crate) fn len_1d<R: Runtime<DType = DType>>(t: &Tensor<R>, arg: &'static str
         }),
     }
 }
+
+/// The value of a tensor of one element as `f64`.
+///
+/// # Errors
+///
+/// As [`host_f64`], and when `t` holds nothing.
+pub(crate) fn scalar_f64<R: Runtime<DType = DType>>(t: &Tensor<R>) -> Result<f64> {
+    host_f64(t)?
+        .first()
+        .copied()
+        .ok_or_else(|| numr::error::Error::Internal("a scalar tensor holds no element".into()))
+}

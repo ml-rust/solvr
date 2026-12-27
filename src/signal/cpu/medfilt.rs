@@ -5,7 +5,7 @@
 //! 2. The sliding window pattern doesn't map well to GPU SIMD
 //! 3. Efficient median algorithms (running median) are sequential
 
-use crate::common::host_vec;
+use crate::common::{host_f64, tensor_of};
 use crate::signal::traits::medfilt::MedianFilterAlgorithms;
 use numr::error::{Error, Result};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -59,7 +59,7 @@ fn medfilt_cpu(x: &Tensor<CpuRuntime>, kernel_size: usize) -> Result<Tensor<CpuR
     }
 
     // CPU-specific: extract data for processing
-    let data: Vec<f64> = host_vec(x)?;
+    let data: Vec<f64> = host_f64(x)?;
     let half = kernel_size / 2;
 
     let mut result = Vec::with_capacity(n);
@@ -77,7 +77,7 @@ fn medfilt_cpu(x: &Tensor<CpuRuntime>, kernel_size: usize) -> Result<Tensor<CpuR
         result.push(median);
     }
 
-    Tensor::from_slice(&result, &[n], device)
+    tensor_of(&result, &[n], x.dtype(), device)
 }
 
 /// Apply a 2D median filter to an image (CPU implementation).
@@ -121,7 +121,7 @@ fn medfilt2d_cpu(
     }
 
     // CPU-specific: extract data for processing
-    let data: Vec<f64> = host_vec(x)?;
+    let data: Vec<f64> = host_f64(x)?;
     let half_h = kh / 2;
     let half_w = kw / 2;
 
@@ -149,7 +149,7 @@ fn medfilt2d_cpu(
         }
     }
 
-    Tensor::from_slice(&result, &[height, width], device)
+    tensor_of(&result, &[height, width], x.dtype(), device)
 }
 
 /// The median, the mean of the two middle values when their number is even.

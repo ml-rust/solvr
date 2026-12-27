@@ -27,6 +27,7 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 - `ExtensionMode` and `Dwt2dResult` are now exported.
 - `Wavelet::evaluate_complex` returns both parts of a continuous wavelet.
 - One vector can now be turned by a batch of rotations.
+- Filters, wavelets, spectra, the Hilbert transform, median and Wiener filters, and peak finding now accept 32-bit signals and return 32-bit results.
 
 ### Changed
 
@@ -48,6 +49,7 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 - Spectrum scaling of periodograms and Welch estimates now returns the squared amplitude, and spectral windows are now periodic.
 - Two-sided periodograms, Welch estimates and cross spectra now return every frequency in the order of `fftfreq` instead of only the positive half.
 - Lomb-Scargle periodograms no longer return NaN at frequency zero.
+- Coherence no longer falls to zero for very quiet signals.
 - Procrustes scaling is now optimal when a reflection is ruled out.
 - Interpolating between close rotations now returns a rotation.
 - Spherical Voronoi regions and areas are now correct when the points leave part of the sphere empty or share corners.

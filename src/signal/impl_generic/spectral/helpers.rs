@@ -2,12 +2,14 @@
 //!
 //! Window generation for spectral analysis. Uses Tensor operations where possible.
 use crate::DType;
+use crate::common::{host_f64, scalar_f64, tensor_of};
 
-use crate::signal::traits::spectral::SpectralWindow;
+use crate::signal::traits::spectral::{PsdScaling, SpectralWindow};
 use crate::window::{
     generate_blackman_f64, generate_hamming_f64, generate_hann_f64, generate_kaiser_f64,
 };
 use numr::error::Result;
+use numr::ops::{ReduceOps, TensorOps};
 use numr::runtime::Runtime;
 use numr::tensor::Tensor;
 
@@ -16,13 +18,14 @@ use numr::tensor::Tensor;
 /// Window generation is a setup operation (not hot path) and happens once per
 /// spectral computation. The coefficients are computed analytically and placed
 /// directly on the target device. The windows are periodic, as SciPy's spectral
-/// functions use them.
+/// functions use them. The window has the type `dtype` of the signal.
 pub fn generate_window<R: Runtime<DType = DType>>(
     window: &SpectralWindow<R>,
     length: usize,
+    dtype: DType,
     device: &R::Device,
 ) -> Result<Tensor<R>> {
-    let values = |w: Vec<f64>| Tensor::from_slice(&w, &[w.len()], device);
+    let values = |w: Vec<f64>| tensor_of(&w, &[w.len()], dtype, device);
     match window {
         SpectralWindow::Rectangular => values(vec![1.0; length]),
         SpectralWindow::Hann => values(generate_hann_f64(length)),
@@ -34,8 +37,33 @@ pub fn generate_window<R: Runtime<DType = DType>>(
             w.truncate(length);
             values(if length == 1 { vec![1.0] } else { w })
         }
-        SpectralWindow::Custom(w) => Ok(w.clone()),
+        SpectralWindow::Custom(w) if w.dtype() == dtype => Ok(w.clone()),
+        SpectralWindow::Custom(w) => tensor_of(&host_f64(w)?, w.shape(), dtype, device),
     }
+}
+
+/// The factor that turns the power `|FFT|^2` of a windowed signal into `scaling`.
+pub fn power_scale<R, C>(
+    client: &C,
+    window: &Tensor<R>,
+    fs: f64,
+    scaling: PsdScaling,
+) -> Result<f64>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + ReduceOps<R>,
+{
+    Ok(match scaling {
+        PsdScaling::Density => {
+            let squares = client.mul(window, window)?;
+            1.0 / (fs * scalar_f64(&client.sum(&squares, &[0], false)?)?)
+        }
+        PsdScaling::Spectrum => {
+            // A sine's peak reads its power, whatever the window.
+            let sum = scalar_f64(&client.sum(window, &[0], false)?)?;
+            1.0 / (sum * sum)
+        }
+    })
 }
 
 /// Per-bin factors that fold a two-sided power spectrum of length `nfft`

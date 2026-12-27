@@ -4,7 +4,7 @@
 //! statistics over sliding windows, which involves sequential data access
 //! patterns that don't parallelize efficiently on GPU.
 
-use crate::common::host_vec;
+use crate::common::{host_f64, tensor_of};
 use crate::signal::traits::wiener::WienerAlgorithms;
 use numr::error::{Error, Result};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -68,7 +68,7 @@ fn wiener_cpu(
     }
 
     // CPU-specific: extract data for processing
-    let data: Vec<f64> = host_vec(x)?;
+    let data: Vec<f64> = host_f64(x)?;
     let half = ksize / 2;
 
     // Compute local mean and variance for each point
@@ -122,7 +122,7 @@ fn wiener_cpu(
         result.push(filtered);
     }
 
-    Tensor::from_slice(&result, &[n], device)
+    tensor_of(&result, &[n], x.dtype(), device)
 }
 
 /// Apply a 2D Wiener filter for noise reduction in images (CPU implementation).
@@ -165,7 +165,7 @@ fn wiener2d_cpu(
     }
 
     // CPU-specific: extract data for processing
-    let data: Vec<f64> = host_vec(x)?;
+    let data: Vec<f64> = host_f64(x)?;
     let half_h = kh / 2;
     let half_w = kw / 2;
 
@@ -232,7 +232,7 @@ fn wiener2d_cpu(
         result[i] = local_mean + filter_coeff * (data[i] - local_mean);
     }
 
-    Tensor::from_slice(&result, &[height, width], device)
+    tensor_of(&result, &[height, width], x.dtype(), device)
 }
 
 #[cfg(test)]

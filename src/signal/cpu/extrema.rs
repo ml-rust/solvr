@@ -4,7 +4,7 @@
 //! with variable-sized neighborhoods. While GPUs can parallelize comparisons,
 //! the gather/scatter patterns for variable order make this inefficient.
 
-use crate::common::host_vec;
+use crate::common::{host_f64, tensor_of};
 use crate::signal::traits::extrema::{ExtremaAlgorithms, ExtremaResult, ExtremumMode};
 use numr::error::{Error, Result};
 use numr::runtime::cpu::{CpuClient, CpuRuntime};
@@ -68,7 +68,7 @@ fn argrel_cpu(
     }
 
     // CPU-specific: extract data for comparison
-    let data: Vec<f64> = host_vec(x)?;
+    let data: Vec<f64> = host_f64(x)?;
 
     // Any further neighbor lies outside the signal or, wrapped, repeats one
     // already compared.
@@ -158,7 +158,7 @@ fn argrel_cpu(
         }
     }
 
-    let values_tensor = Tensor::from_slice(&values, &[values.len()], device)?;
+    let values_tensor = tensor_of(&values, &[values.len()], x.dtype(), device)?;
 
     Ok(ExtremaResult {
         indices,

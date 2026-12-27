@@ -3,7 +3,7 @@
 // Allow non-snake_case for `worN` parameter - follows SciPy's naming convention
 #![allow(non_snake_case)]
 use crate::DType;
-use crate::common::host_vec;
+use crate::common::{host_f64, tensor_of};
 
 use crate::signal::filter::types::SosFilter;
 use crate::signal::traits::frequency_response::{FreqzResult, FreqzSpec};
@@ -26,20 +26,22 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + TensorOps<R> + RuntimeClient<R>,
 {
+    let dtype = b.dtype();
+
     // Get frequencies
     let w: Vec<f64> = match worN {
         FreqzSpec::NumPoints(n) => {
             let end = if whole { 2.0 * PI } else { PI };
             (0..n).map(|i| i as f64 * end / n as f64).collect()
         }
-        FreqzSpec::Frequencies(ref tensor) => host_vec(tensor)?,
+        FreqzSpec::Frequencies(ref tensor) => host_f64(tensor)?,
     };
 
     let n_freqs = w.len();
 
     // Get filter coefficients
-    let b_data: Vec<f64> = host_vec(b)?;
-    let a_data: Vec<f64> = host_vec(a)?;
+    let b_data: Vec<f64> = host_f64(b)?;
+    let a_data: Vec<f64> = host_f64(a)?;
 
     // Normalize by a[0]
     let a0 = a_data.first().copied().unwrap_or(0.0);
@@ -91,9 +93,9 @@ where
     }
 
     Ok(FreqzResult {
-        w: Tensor::from_slice(&w, &[n_freqs], device)?,
-        h_real: Tensor::from_slice(&h_real, &[n_freqs], device)?,
-        h_imag: Tensor::from_slice(&h_imag, &[n_freqs], device)?,
+        w: tensor_of(&w, &[n_freqs], dtype, device)?,
+        h_real: tensor_of(&h_real, &[n_freqs], dtype, device)?,
+        h_imag: tensor_of(&h_imag, &[n_freqs], dtype, device)?,
     })
 }
 
@@ -110,6 +112,7 @@ where
     C: ScalarOps<R> + TensorOps<R> + RuntimeClient<R>,
 {
     let n_sections = sos.num_sections();
+    let dtype = sos.sections.dtype();
 
     if n_sections == 0 {
         // Unity gain
@@ -118,13 +121,13 @@ where
                 let end = if whole { 2.0 * PI } else { PI };
                 (0..n).map(|i| i as f64 * end / n as f64).collect()
             }
-            FreqzSpec::Frequencies(ref tensor) => host_vec(tensor)?,
+            FreqzSpec::Frequencies(ref tensor) => host_f64(tensor)?,
         };
         let n_freqs = w.len();
         return Ok(FreqzResult {
-            w: Tensor::from_slice(&w, &[n_freqs], device)?,
-            h_real: Tensor::from_slice(&vec![1.0; n_freqs], &[n_freqs], device)?,
-            h_imag: Tensor::from_slice(&vec![0.0; n_freqs], &[n_freqs], device)?,
+            w: tensor_of(&w, &[n_freqs], dtype, device)?,
+            h_real: tensor_of(&vec![1.0; n_freqs], &[n_freqs], dtype, device)?,
+            h_imag: tensor_of(&vec![0.0; n_freqs], &[n_freqs], dtype, device)?,
         });
     }
 
@@ -134,13 +137,13 @@ where
             let end = if whole { 2.0 * PI } else { PI };
             (0..n).map(|i| i as f64 * end / n as f64).collect()
         }
-        FreqzSpec::Frequencies(ref tensor) => host_vec(tensor)?,
+        FreqzSpec::Frequencies(ref tensor) => host_f64(tensor)?,
     };
 
     let n_freqs = w.len();
 
     // Get SOS coefficients
-    let sos_data: Vec<f64> = host_vec(&sos.sections)?;
+    let sos_data: Vec<f64> = host_f64(&sos.sections)?;
 
     // Initialize H = 1 (unity)
     let mut h_real = vec![1.0; n_freqs];
@@ -196,9 +199,9 @@ where
     }
 
     Ok(FreqzResult {
-        w: Tensor::from_slice(&w, &[n_freqs], device)?,
-        h_real: Tensor::from_slice(&h_real, &[n_freqs], device)?,
-        h_imag: Tensor::from_slice(&h_imag, &[n_freqs], device)?,
+        w: tensor_of(&w, &[n_freqs], dtype, device)?,
+        h_real: tensor_of(&h_real, &[n_freqs], dtype, device)?,
+        h_imag: tensor_of(&h_imag, &[n_freqs], dtype, device)?,
     })
 }
 
@@ -213,9 +216,9 @@ where
     R: Runtime<DType = DType>,
     C: ScalarOps<R> + TensorOps<R> + RuntimeClient<R>,
 {
-    let w_data: Vec<f64> = host_vec(w)?;
-    let b_data: Vec<f64> = host_vec(b)?;
-    let a_data: Vec<f64> = host_vec(a)?;
+    let w_data: Vec<f64> = host_f64(w)?;
+    let b_data: Vec<f64> = host_f64(b)?;
+    let a_data: Vec<f64> = host_f64(a)?;
     let device = w.device();
 
     // Group delay = -d(phase)/dω
@@ -272,5 +275,5 @@ where
         }
     }
 
-    Tensor::from_slice(&tau, &[tau.len()], device)
+    tensor_of(&tau, &[tau.len()], w.dtype(), device)
 }

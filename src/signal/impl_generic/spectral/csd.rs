@@ -2,15 +2,15 @@
 //!
 //! Uses numr tensor ops - backend-optimized (SIMD on CPU, kernels on GPU).
 use crate::DType;
-use crate::common::len_1d;
+use crate::common::{len_1d, tensor_of};
 
 use crate::signal::impl_generic::helpers::{
     DetrendMode, detrend_tensor_impl, extract_segments_impl,
 };
 use crate::signal::impl_generic::spectral::helpers::{
-    generate_window, onesided_factors, two_sided_imag_signs, two_sided_source_bins,
+    generate_window, onesided_factors, power_scale, two_sided_imag_signs, two_sided_source_bins,
 };
-use crate::signal::traits::spectral::{CsdResult, Detrend, PsdScaling, WelchParams};
+use crate::signal::traits::spectral::{CsdResult, Detrend, WelchParams};
 use numr::algorithm::fft::{FftAlgorithms, FftNormalization};
 use numr::error::{Error, Result};
 use numr::ops::{ComplexOps, ReduceOps, ScalarOps, ShapeOps, TensorOps, UtilityOps};
@@ -87,12 +87,7 @@ where
     }
 
     // Generate window tensor
-    let window = generate_window(&params.window, nperseg, &params.device)?;
-
-    // Compute window sum of squares for normalization
-    let win_sq = client.mul(&window, &window)?;
-    let win_sum_sq_tensor = client.sum(&win_sq, &[0], false)?;
-    let win_sum_sq: f64 = win_sum_sq_tensor.item()?;
+    let window = generate_window(&params.window, nperseg, x.dtype(), &params.device)?;
 
     // Extract overlapping segments as 2D tensors [num_segments, nperseg]
     let x_segments = extract_segments_impl(client, x, nperseg, noverlap)?;
@@ -141,14 +136,7 @@ where
     let pxy_avg = client.div_scalar(&pxy_sum, num_segments as f64)?;
 
     // Apply scaling
-    let scale = match params.scaling {
-        PsdScaling::Density => 1.0 / (params.fs * win_sum_sq),
-        PsdScaling::Spectrum => {
-            // A sine's peak reads its power, whatever the window.
-            let win_sum: f64 = client.sum(&window, &[0], false)?.item()?;
-            1.0 / (win_sum * win_sum)
-        }
-    };
+    let scale = power_scale(client, &window, params.fs, params.scaling)?;
 
     let pxy_scaled = client.mul_scalar(&pxy_avg, scale)?;
 
@@ -161,7 +149,12 @@ where
     // `fftfreq` order. For real signals a mirrored bin is the conjugate.
     let (pxy_real, pxy_imag, freqs) = if params.onesided {
         let factors = onesided_factors(nfft);
-        let factors = Tensor::from_slice(&factors, &[factors.len()], &params.device)?;
+        let factors = tensor_of(
+            &factors,
+            &[factors.len()],
+            pxy_real_base.dtype(),
+            &params.device,
+        )?;
         let pxy_real = client.mul(&pxy_real_base, &factors)?;
         let pxy_imag = client.mul(&pxy_imag_base, &factors)?;
         let freqs = client.rfftfreq(nfft, 1.0 / params.fs, pxy_real.dtype(), &params.device)?;
@@ -170,7 +163,7 @@ where
         let bins = two_sided_source_bins(nfft);
         let bins = Tensor::from_slice(&bins, &[nfft], &params.device)?;
         let signs = two_sided_imag_signs(nfft);
-        let signs = Tensor::from_slice(&signs, &[nfft], &params.device)?;
+        let signs = tensor_of(&signs, &[nfft], pxy_imag_base.dtype(), &params.device)?;
         let pxy_real = client.index_select(&pxy_real_base, 0, &bins)?;
         let pxy_imag = client.mul(&client.index_select(&pxy_imag_base, 0, &bins)?, &signs)?;
         let freqs = client.fftfreq(nfft, 1.0 / params.fs, pxy_real.dtype(), &params.device)?;

@@ -72,7 +72,7 @@ where
     }
 
     // Generate window tensor
-    let window = generate_window(&params.window, nperseg, &params.device)?;
+    let window = generate_window(&params.window, nperseg, x.dtype(), &params.device)?;
 
     // Extract overlapping segments as 2D tensors [num_segments, nperseg]
     let x_segments = extract_segments_impl(client, x, nperseg, noverlap)?;
@@ -124,19 +124,14 @@ where
     let pxy_complex = client.mul(&x_conj, &y_fft)?;
     let pxy_sum = client.sum(&pxy_complex, &[0], false)?;
 
-    // Compute |Pxy|² = real(Pxy)² + imag(Pxy)²
-    let pxy_conj = client.conj(&pxy_sum)?;
-    let pxy_mag_sq_complex = client.mul(&pxy_conj, &pxy_sum)?;
-    let pxy_mag_sq = client.real(&pxy_mag_sq_complex)?;
-
-    // Compute coherence: Cxy = |Pxy|² / (Pxx * Pyy)
-    let pxx_pyy = client.mul(&pxx_sum, &pyy_sum)?;
-
-    // Avoid division by zero - add small epsilon
-    let epsilon = 1e-30;
-    let pxx_pyy_safe = client.add_scalar(&pxx_pyy, epsilon)?;
-
-    let cxy = client.div(&pxy_mag_sq, &pxx_pyy_safe)?;
+    // Cxy = |Pxy|² / (Pxx * Pyy), as the square of Pxy / (√Pxx * √Pyy). The product of two
+    // powers would leave the range of 32 bits for quiet signals.
+    let scale = client.mul(&client.sqrt(&pxx_sum)?, &client.sqrt(&pyy_sum)?)?;
+    // A bin without power in one signal has no cross power either, and gets 0.
+    let scale = client.add_scalar(&scale, f64::from(f32::MIN_POSITIVE))?;
+    let re = client.div(&client.real(&pxy_sum)?, &scale)?;
+    let im = client.div(&client.imag(&pxy_sum)?, &scale)?;
+    let cxy = client.add(&client.mul(&re, &re)?, &client.mul(&im, &im)?)?;
 
     // Clamp to [0, 1] range
     let zeros = Tensor::zeros(cxy.shape(), cxy.dtype(), &params.device)?;
