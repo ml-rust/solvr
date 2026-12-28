@@ -59,8 +59,9 @@ where
 
 /// Return `true` when every element in `x` is finite (neither NaN nor Inf).
 ///
-/// Casts the backend-native mask (`U8` on CPU/CUDA, `U32` on WebGPU) to `F64`
-/// and reduces with `min` so the check stays on device across all backends.
+/// Casts the backend-native mask (`U8` on CPU/CUDA, `U32` on WebGPU) to `F32`
+/// and reduces with `min` so the check stays on device across all backends,
+/// including WebGPU where `F64` reductions are unsupported.
 pub(crate) fn all_finite<R, C>(client: &C, x: &Tensor<R>) -> Result<bool>
 where
     R: Runtime<DType = DType>,
@@ -69,9 +70,9 @@ where
     if x.numel() == 0 {
         return Ok(true);
     }
-    let mask = client.cast(&client.isfinite(x)?, DType::F64)?;
+    let mask = client.cast(&client.isfinite(x)?, DType::F32)?;
     let dims: Vec<usize> = (0..mask.ndim()).collect();
-    Ok(client.min(&mask, &dims, false)?.item::<f64>()? == 1.0)
+    Ok(client.min(&mask, &dims, false)?.item::<f32>()? != 0.0)
 }
 
 /// Compute forward finite difference gradient using tensor operations.
