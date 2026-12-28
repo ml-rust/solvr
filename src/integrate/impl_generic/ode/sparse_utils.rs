@@ -222,13 +222,11 @@ where
     R: Runtime<DType = DType>,
     C: IterativeSolvers<R>,
 {
-    let gmres_opts = GmresOptions {
-        max_iter: sparse_config.max_gmres_iter,
-        rtol: sparse_config.gmres_tol,
-        atol: 1e-14,
-        preconditioner: sparse_config.preconditioner,
-        ..Default::default()
-    };
+    let mut gmres_opts = GmresOptions::default();
+    gmres_opts.max_iter = sparse_config.max_gmres_iter;
+    gmres_opts.rtol = sparse_config.gmres_tol;
+    gmres_opts.atol = 1e-14;
+    gmres_opts.preconditioner = sparse_config.preconditioner;
 
     let result = client.gmres(m_sparse, b, None, gmres_opts).map_err(|e| {
         numr::error::Error::Internal(format!(

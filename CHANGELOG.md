@@ -9,6 +9,17 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 ---
 
+## [0.10.0] - 2026-12-28
+
+### Breaking
+
+- Requires numr 3.0.
+
+### Changed
+
+- Sparse solver option construction now uses defaults with field assignment for compatibility with non-exhaustive option structs in numr 3.0.
+- All-pairs shortest-path negative-cycle checking now reads the diagonal in a single transfer instead of one read per node.
+
 ## [0.9.0] - 2026-12-27
 
 ### Breaking

@@ -38,34 +38,30 @@ where
 
     let (solution, iterations, residual_norm, converged) = match options.solver {
         SparseSolver::Cg => {
-            let opts = CgOptions {
-                max_iter: options.max_iter,
-                rtol: options.tolerance,
-                atol: options.tolerance * 0.01,
-                preconditioner,
-            };
+            let mut opts = CgOptions::default();
+            opts.max_iter = options.max_iter;
+            opts.rtol = options.tolerance;
+            opts.atol = options.tolerance * 0.01;
+            opts.preconditioner = preconditioner;
             let r = client.cg(a, rhs, None, opts).map_err(PdeError::from)?;
             (r.solution, r.iterations, r.residual_norm, r.converged)
         }
         SparseSolver::Gmres => {
-            let opts = GmresOptions {
-                max_iter: options.max_iter,
-                rtol: options.tolerance,
-                atol: options.tolerance * 0.01,
-                restart: 30,
-                preconditioner,
-                ..Default::default()
-            };
+            let mut opts = GmresOptions::default();
+            opts.max_iter = options.max_iter;
+            opts.rtol = options.tolerance;
+            opts.atol = options.tolerance * 0.01;
+            opts.restart = 30;
+            opts.preconditioner = preconditioner;
             let r = client.gmres(a, rhs, None, opts).map_err(PdeError::from)?;
             (r.solution, r.iterations, r.residual_norm, r.converged)
         }
         SparseSolver::BiCgStab => {
-            let opts = BiCgStabOptions {
-                max_iter: options.max_iter,
-                rtol: options.tolerance,
-                atol: options.tolerance * 0.01,
-                preconditioner,
-            };
+            let mut opts = BiCgStabOptions::default();
+            opts.max_iter = options.max_iter;
+            opts.rtol = options.tolerance;
+            opts.atol = options.tolerance * 0.01;
+            opts.preconditioner = preconditioner;
             let r = client
                 .bicgstab(a, rhs, None, opts)
                 .map_err(PdeError::from)?;

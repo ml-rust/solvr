@@ -118,11 +118,13 @@ impl<R: Runtime<DType = DType>> DirectSparseSolver<R> {
             inv_col_perm_tensor: None,
             symbolic: None,
             factors: None,
-            lu_options: LuOptions {
-                pivot_tolerance: config.pivot_tolerance,
-                pivot_threshold: config.pivot_threshold,
-                diagonal_shift: config.diagonal_shift,
-                check_zeros: true,
+            lu_options: {
+                let mut opts = LuOptions::default();
+                opts.pivot_tolerance = config.pivot_tolerance;
+                opts.pivot_threshold = config.pivot_threshold;
+                opts.diagonal_shift = config.diagonal_shift;
+                opts.check_zeros = true;
+                opts
             },
             cached_permuted_csc: None,
             gather_row_indices: None,

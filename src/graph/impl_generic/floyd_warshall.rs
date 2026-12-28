@@ -86,12 +86,12 @@ where
         pred = client.where_cond(&mask, &pred_kj, &pred)?;
     }
 
-    // Check only the diagonal for negative cycles without copying the full matrices.
-    for i in 0..n {
-        let diag = d.narrow(0, i, 1)?.narrow(1, i, 1)?.contiguous()?;
-        if host_vec::<f64, _>(&diag)?[0] < 0.0 {
-            return Err(negative_cycle("floyd_warshall"));
-        }
+    // Check only the diagonal for negative cycles in a single device read.
+    if host_vec::<f64, _>(&d.diagonal(0, 0, 1)?)?
+        .iter()
+        .any(|&v| v < 0.0)
+    {
+        return Err(negative_cycle("floyd_warshall"));
     }
 
     Ok(AllPairsResult {
