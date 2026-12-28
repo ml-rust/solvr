@@ -7,6 +7,7 @@ pub type PdeResult<T> = Result<T, PdeError>;
 
 /// Errors that can occur during PDE solving.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum PdeError {
     /// Invalid grid specification.
     InvalidGrid { context: String },

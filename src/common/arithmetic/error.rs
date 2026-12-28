@@ -10,6 +10,7 @@ pub type ArithmeticResult<T> = Result<T, ArithmeticError>;
 ///
 /// Read the operation stage and error details before changing the calculation.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ArithmeticError {
     /// The selected dtype is outside the F32/F64 arithmetic domain.
     UnsupportedDType {

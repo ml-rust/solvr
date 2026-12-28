@@ -14,11 +14,19 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 ### Breaking
 
 - Requires numr 3.0.
+- All six module error enums are now non-exhaustive, so match arms in external callers need a wildcard branch.
+
+### Fixed
+
+- Centered inverse short-time Fourier transform with a single frame and even transform size now returns an error when no output length is given instead of producing an empty signal.
+- Short-time Fourier transform and its inverse now reject windows whose numeric type does not match the signal.
+- Custom spectral windows with the wrong length now return an error before computation.
 
 ### Changed
 
 - Sparse solver option construction now uses defaults with field assignment for compatibility with non-exhaustive option structs in numr 3.0.
 - All-pairs shortest-path negative-cycle checking now reads the diagonal in a single transfer instead of one read per node.
+- Constrained and semidefinite optimization now check tensor finiteness elementwise on device instead of summing or taking a norm first.
 
 ## [0.9.0] - 2026-12-27
 

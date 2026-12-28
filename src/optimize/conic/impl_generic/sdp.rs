@@ -20,7 +20,7 @@ use numr::tensor::Tensor;
 
 use crate::optimize::conic::traits::sdp::{SdpOptions, SdpResult};
 use crate::optimize::error::{OptimizeError, OptimizeResult};
-use crate::optimize::minimize::impl_generic::utils::{tensor_dot, tensor_norm};
+use crate::optimize::minimize::impl_generic::utils::{all_finite, tensor_dot, tensor_norm};
 
 /// SDP interior point implementation.
 ///
@@ -153,7 +153,7 @@ where
         let dy = LinearAlgebraAlgorithms::solve(client, &schur, &rhs)
             .ok()
             .filter(|dy| {
-                size(dy).is_ok_and(|s| s.is_finite())
+                all_finite(client, dy).unwrap_or(false)
                     && client
                         .matmul(&schur, dy)
                         .and_then(|r| client.sub(&r, &rhs))

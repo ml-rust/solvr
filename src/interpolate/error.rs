@@ -8,6 +8,7 @@ pub type InterpolateResult<T> = Result<T, InterpolateError>;
 
 /// Errors that can occur during interpolation.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum InterpolateError {
     /// Input arrays have mismatched lengths.
     ShapeMismatch {

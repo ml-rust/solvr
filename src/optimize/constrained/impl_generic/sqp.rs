@@ -19,7 +19,8 @@ use crate::optimize::constrained::traits::types::{
 };
 use crate::optimize::error::{OptimizeError, OptimizeResult};
 use crate::optimize::minimize::impl_generic::utils::{
-    finite_difference_gradient_bounded, finite_difference_jacobian_bounded, tensor_dot, tensor_norm,
+    all_finite, finite_difference_gradient_bounded, finite_difference_jacobian_bounded, tensor_dot,
+    tensor_norm,
 };
 
 use super::qp_subproblem::{QpSubproblemResult, qp_subproblem_impl};
@@ -383,12 +384,7 @@ where
             upper,
         )?;
         self.count(n);
-        if !self
-            .client
-            .sum(&self.client.abs(&grad)?, &[0], false)?
-            .item::<f64>()?
-            .is_finite()
-        {
+        if !all_finite(self.client, &grad)? {
             return Err(OptimizeError::NumericalError {
                 message: format!("{}: the gradient is not finite", self.name),
             });

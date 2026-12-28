@@ -62,6 +62,15 @@ where
                 reason: format!("window must have shape [{n_fft}], got {:?}", w.shape()),
             });
         }
+        if w.dtype() != dtype {
+            return Err(Error::InvalidArgument {
+                arg: "window",
+                reason: format!(
+                    "window dtype {:?} must match signal dtype {dtype:?}",
+                    w.dtype()
+                ),
+            });
+        }
         w
     } else {
         default_window = client.hann_window(n_fft, dtype, client.device())?;

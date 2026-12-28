@@ -106,4 +106,26 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_istft_single_centered_frame_even_nfft_errors() {
+        let (client, device) = setup();
+        let spectrum =
+            Tensor::<CpuRuntime>::zeros(&[1, 5], numr::dtype::DType::Complex64, &device).unwrap();
+        let err = client
+            .istft(&spectrum, Some(4), None, true, None, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("output length is 0"), "{err}");
+    }
+
+    #[test]
+    fn test_stft_window_dtype_mismatch_errors() {
+        let (client, device) = setup();
+        let signal = Tensor::<CpuRuntime>::zeros(&[64], numr::dtype::DType::F64, &device).unwrap();
+        let win_f32 = Tensor::<CpuRuntime>::ones(&[16], numr::dtype::DType::F32, &device).unwrap();
+        let err = client
+            .stft(&signal, 16, Some(4), Some(&win_f32), false, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("window dtype"), "{err}");
+    }
 }

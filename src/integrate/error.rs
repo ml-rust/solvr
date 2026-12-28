@@ -8,6 +8,7 @@ pub type IntegrateResult<T> = Result<T, IntegrateError>;
 
 /// Errors that can occur during numerical integration.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum IntegrateError {
     /// The solver did not converge within the specified tolerance.
     DidNotConverge {

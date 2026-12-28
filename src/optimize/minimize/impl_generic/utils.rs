@@ -57,6 +57,23 @@ where
     scalar_to_f64(&sum, "tensor_dot")
 }
 
+/// Return `true` when every element in `x` is finite (neither NaN nor Inf).
+///
+/// Casts the backend-native mask (`U8` on CPU/CUDA, `U32` on WebGPU) to `F64`
+/// and reduces with `min` so the check stays on device across all backends.
+pub(crate) fn all_finite<R, C>(client: &C, x: &Tensor<R>) -> Result<bool>
+where
+    R: Runtime<DType = DType>,
+    C: TensorOps<R> + RuntimeClient<R>,
+{
+    if x.numel() == 0 {
+        return Ok(true);
+    }
+    let mask = client.cast(&client.isfinite(x)?, DType::F64)?;
+    let dims: Vec<usize> = (0..mask.ndim()).collect();
+    Ok(client.min(&mask, &dims, false)?.item::<f64>()? == 1.0)
+}
+
 /// Compute forward finite difference gradient using tensor operations.
 ///
 /// For each dimension i, computes (f(x + eps*e_i) - f(x)) / eps

@@ -7,6 +7,7 @@ pub type OptimizeResult<T> = Result<T, OptimizeError>;
 
 /// Errors that can occur during optimization.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum OptimizeError {
     /// The solver did not converge within the maximum iterations.
     DidNotConverge {

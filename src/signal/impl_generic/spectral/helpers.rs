@@ -8,7 +8,7 @@ use crate::signal::traits::spectral::{PsdScaling, SpectralWindow};
 use crate::window::{
     generate_blackman_f64, generate_hamming_f64, generate_hann_f64, generate_kaiser_f64,
 };
-use numr::error::Result;
+use numr::error::{Error, Result};
 use numr::ops::{ComplexOps, ReduceOps, ScalarOps, TensorOps};
 use numr::runtime::Runtime;
 use numr::tensor::Tensor;
@@ -37,8 +37,22 @@ pub fn generate_window<R: Runtime<DType = DType>>(
             w.truncate(length);
             values(if length == 1 { vec![1.0] } else { w })
         }
-        SpectralWindow::Custom(w) if w.dtype() == dtype => Ok(w.clone()),
-        SpectralWindow::Custom(w) => tensor_of(&host_f64(w)?, w.shape(), dtype, device),
+        SpectralWindow::Custom(w) => {
+            if w.shape() != [length] {
+                return Err(Error::InvalidArgument {
+                    arg: "window",
+                    reason: format!(
+                        "custom window must have shape [{length}], got {:?}",
+                        w.shape()
+                    ),
+                });
+            }
+            if w.dtype() == dtype {
+                Ok(w.clone())
+            } else {
+                tensor_of(&host_f64(w)?, w.shape(), dtype, device)
+            }
+        }
     }
 }
 
@@ -138,5 +152,18 @@ mod side_tests {
         assert_eq!(two_sided_source_bins(6), [0, 1, 2, 3, 2, 1]);
         assert_eq!(two_sided_source_bins(5), [0, 1, 2, 2, 1]);
         assert_eq!(two_sided_imag_signs(5), [1.0, 1.0, 1.0, -1.0, -1.0]);
+    }
+
+    #[test]
+    fn custom_window_wrong_length_errors() {
+        let device = <numr::runtime::cpu::CpuRuntime as Runtime>::Device::default();
+        let bad_win =
+            Tensor::<numr::runtime::cpu::CpuRuntime>::ones(&[8], DType::F64, &device).unwrap();
+        let window = SpectralWindow::Custom(bad_win);
+        let err = generate_window(&window, 16, DType::F64, &device).unwrap_err();
+        assert!(
+            err.to_string().contains("custom window must have shape"),
+            "{err}"
+        );
     }
 }

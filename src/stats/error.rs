@@ -7,6 +7,7 @@ pub type StatsResult<T> = Result<T, StatsError>;
 
 /// Errors that can occur during statistical operations.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum StatsError {
     /// Invalid parameter value for a distribution.
     InvalidParameter {

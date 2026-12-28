@@ -68,6 +68,15 @@ where
                 reason: format!("window must have shape [{n_fft}], got {:?}", w.shape()),
             });
         }
+        if w.dtype() != real_dtype {
+            return Err(Error::InvalidArgument {
+                arg: "window",
+                reason: format!(
+                    "window dtype {:?} must match signal dtype {real_dtype:?}",
+                    w.dtype()
+                ),
+            });
+        }
         w
     } else {
         default_window = client.hann_window(n_fft, real_dtype, client.device())?;
@@ -92,7 +101,15 @@ where
 
     let full_len = n_fft + (n_frames - 1) * hop;
     let pad_left = if center { n_fft / 2 } else { 0 };
-    let final_len = length.unwrap_or(full_len - 2 * pad_left);
+    let final_len = length.unwrap_or_else(|| full_len.saturating_sub(2 * pad_left));
+    if final_len == 0 {
+        return Err(Error::InvalidArgument {
+            arg: "length",
+            reason: format!(
+                "istft output length is 0 (n_frames={n_frames}, n_fft={n_fft}, center={center}); provide more frames or explicit length"
+            ),
+        });
+    }
 
     // The frames are transformed together, in chunks that bound the memory in use.
     let chunk = frames_per_chunk(rows, n_fft);
