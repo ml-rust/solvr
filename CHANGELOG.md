@@ -13,7 +13,6 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 ### Breaking
 
-- Requires numr 3.0.
 - All six module error enums are now non-exhaustive, so match arms in external callers need a wildcard branch.
 
 ### Fixed
@@ -24,6 +23,7 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 ### Changed
 
+- Requires numr 3.0.
 - Sparse solver option construction now uses defaults with field assignment for compatibility with non-exhaustive option structs in numr 3.0.
 - All-pairs shortest-path negative-cycle checking now reads the diagonal in a single transfer instead of one read per node.
 - Constrained and semidefinite optimization now check tensor finiteness elementwise on device instead of summing or taking a norm first.
