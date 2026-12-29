@@ -9,7 +9,7 @@ Tags `v0.1.0` through `v0.2.0` predate this file. Every entry is a delta against
 
 ---
 
-## [0.10.0] - 2026-12-28
+## [0.10.0] - 2026-12-29
 
 ### Breaking
 
